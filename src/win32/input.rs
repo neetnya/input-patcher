@@ -55,11 +55,6 @@ pub fn send_wheel(direction: ScrollDirection, amplitude: u32) -> bool {
     unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
 }
 
-/// 注入鼠标点击；当提供 `fixed_x` / `fixed_y` 时先绝对定位到虚拟桌面坐标。
-pub fn send_mouse_click(btn: MouseBtn, fixed_x: Option<i32>, fixed_y: Option<i32>) -> bool {
-    send_mouse_click_held(btn, fixed_x, fixed_y, 20)
-}
-
 /// 注入鼠标点击并指定按下保持时长 `hold_ms`，高频连发时可缩短保持时间以保证节奏准确。
 pub fn send_mouse_click_held(
     btn: MouseBtn,

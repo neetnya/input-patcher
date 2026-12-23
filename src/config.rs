@@ -10,20 +10,11 @@ pub const MIN_AMPLITUDE: u32 = 1;
 pub const MAX_AMPLITUDE: u32 = 20;
 pub const DEFAULT_AMPLITUDE: u32 = 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub general: GeneralConfig,
     pub profiles: Vec<ProfileConfig>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            profiles: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,47 +43,32 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileMode {
+    #[default]
     Scroll,
     Repeat,
     Macro,
     KeyPatch,
 }
 
-impl Default for ProfileMode {
-    fn default() -> Self {
-        Self::Scroll
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollDirection {
+    #[default]
     Down,
     Up,
     Left,
     Right,
 }
 
-impl Default for ScrollDirection {
-    fn default() -> Self {
-        Self::Down
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerMode {
+    #[default]
     Toggle,
     Hold,
-}
-
-impl Default for TriggerMode {
-    fn default() -> Self {
-        Self::Toggle
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -418,7 +394,15 @@ pub fn load_config() -> AppConfig {
         return cfg;
     }
     match fs::read_to_string(&path) {
-        Ok(content) => toml::from_str(&content).unwrap_or_default(),
+        Ok(content) => match toml::from_str(&content) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                // 配置解析失败时备份原文件，避免后续自动保存静默覆盖用户配置
+                let backup = path.with_extension("toml.bak");
+                let _ = fs::copy(&path, &backup);
+                AppConfig::default()
+            }
+        },
         Err(_) => AppConfig::default(),
     }
 }
@@ -480,7 +464,10 @@ mod tests {
         assert_eq!(parse_vk_code("LShift"), Some(0xA0));
         assert_eq!(parse_vk_code("s"), Some(0x53));
         assert_eq!(parse_vk_code("F15"), Some(0x7E));
-        for vk in [0x05, 0x06, 0x0D, 0x20, 0x45, 0x70, 0x77, 0xA0, 0xA2] {
+        assert_eq!(parse_vk_code("Num/"), Some(0x6F));
+        assert_eq!(parse_vk_code("XButton1"), Some(0x05));
+        assert_eq!(parse_vk_code("XButton2"), Some(0x06));
+        for vk in [0x05, 0x06, 0x0D, 0x20, 0x45, 0x6F, 0x70, 0x77, 0xA0, 0xA2] {
             let name = vk_to_key_name(vk).unwrap();
             assert_eq!(parse_vk_code(&name), Some(vk));
         }

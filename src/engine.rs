@@ -4,9 +4,16 @@ use crate::config::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+type UiWakeupFn = Box<dyn Fn() + Send + Sync>;
+static UI_WAKEUP: OnceLock<UiWakeupFn> = OnceLock::new();
+
+pub fn register_ui_wakeup(wakeup: impl Fn() + Send + Sync + 'static) {
+    let _ = UI_WAKEUP.set(Box::new(wakeup));
+}
 
 /// 发送给引擎的控制命令（来自悬浮窗 UI 或低级钩子线程）。
 #[derive(Debug, Clone)]
@@ -38,7 +45,7 @@ pub enum EngineCommand {
 }
 
 /// 引擎推给悬浮窗 UI 的状态更新。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UiStatus {
     pub running: bool,
     pub hold_turbo_active: bool,
@@ -46,19 +53,6 @@ pub struct UiStatus {
     pub advisory: Option<String>,
     pub is_error: bool,
     pub needs_elevation: bool,
-}
-
-impl Default for UiStatus {
-    fn default() -> Self {
-        Self {
-            running: false,
-            hold_turbo_active: false,
-            held_key_count: 0,
-            advisory: None,
-            is_error: false,
-            needs_elevation: false,
-        }
-    }
 }
 
 pub fn spawn_engine(
@@ -136,6 +130,9 @@ impl EngineState {
             is_error,
             needs_elevation,
         });
+        if let Some(wakeup) = UI_WAKEUP.get() {
+            wakeup();
+        }
     }
 
     fn set_advisory(&mut self, msg: Option<String>, is_error: bool, needs_elevation: bool) {
@@ -225,24 +222,42 @@ impl EngineState {
                 }
             }
             EngineCommand::StopAll { reason } => {
+                #[cfg(windows)]
+                crate::win32::hooks::reset_hold_turbo_down();
                 self.release_all_holds();
                 self.stop_loop(reason);
             }
             EngineCommand::ProfileUpdated => {
-                // 参数变更或切预设时立即刷新节拍；若已清空所有预设则安全停机
+                // 参数变更或切预设时立即刷新预编译钩子表与节拍；安全清理跨预设残留状态
                 self.macro_index = 0;
-                let has_profile = self
-                    .shared_profile
-                    .read()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|_| ()))
-                    .is_some();
-                if !has_profile {
-                    self.release_all_holds();
-                    self.stop_loop(None);
-                } else {
-                    *next_tick = Instant::now();
-                    self.emit_ui();
+                let profile = self.shared_profile.read().ok().and_then(|g| g.clone());
+                #[cfg(windows)]
+                {
+                    crate::win32::hooks::refresh_compiled_rules(profile.as_ref());
+                    crate::win32::hooks::reset_hold_turbo_down();
+                }
+                self.release_all_holds();
+                if self.hold_turbo_active {
+                    self.hold_turbo_active = false;
+                    if !self.running {
+                        self.set_hi_res(false);
+                    }
+                }
+                match profile {
+                    None => {
+                        self.stop_loop(None);
+                    }
+                    Some(p) => {
+                        let is_hook_only = p.mode == ProfileMode::KeyPatch
+                            || (p.mode == ProfileMode::Repeat
+                                && p.repeat.trigger == TriggerMode::Hold);
+                        if is_hook_only && self.running {
+                            self.stop_loop(None);
+                        } else {
+                            *next_tick = Instant::now();
+                            self.emit_ui();
+                        }
+                    }
                 }
             }
             EngineCommand::UpdateGeneral(general) => {
@@ -356,6 +371,7 @@ impl EngineState {
                 continue;
             };
 
+            let step_start = Instant::now();
             let (ok, interval_ms) = self.execute_profile_step(&profile);
             self.report_send_result(ok);
 
@@ -364,15 +380,47 @@ impl EngineState {
             }
 
             self.set_hi_res(interval_ms <= 100);
-            next_tick = Instant::now() + Duration::from_millis(interval_ms as u64);
+            let target_next = step_start + Duration::from_millis(interval_ms as u64);
+            next_tick = target_next.max(Instant::now());
         }
+    }
+
+    fn check_repeat_limits(&mut self, max_count: u64, max_duration_secs: u64) -> bool {
+        if max_count > 0 && self.exec_count >= max_count {
+            #[cfg(windows)]
+            crate::win32::hooks::reset_hold_turbo_down();
+            self.stop_loop(Some("已达计次上限".to_string()));
+            return true;
+        }
+        if max_duration_secs > 0
+            && self
+                .started_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(max_duration_secs))
+        {
+            #[cfg(windows)]
+            crate::win32::hooks::reset_hold_turbo_down();
+            self.stop_loop(Some("已达时长上限".to_string()));
+            return true;
+        }
+        false
     }
 
     fn execute_profile_step(&mut self, profile: &ProfileConfig) -> (bool, u32) {
         // Hold-to-Turbo 优先于当前显示模式，方便在任何时候按住连发
         if self.hold_turbo_active {
             let r = &profile.repeat;
-            let ok = execute_action(&r.target, r.fixed_x, r.fixed_y);
+            if r.target.trim().is_empty() {
+                #[cfg(windows)]
+                crate::win32::hooks::reset_hold_turbo_down();
+                self.stop_loop(Some("请先设置连发目标".to_string()));
+                return (true, 200);
+            }
+            if self.check_repeat_limits(r.max_count, r.max_duration_secs) {
+                return (true, 100);
+            }
+            let hold_ms = (r.interval_ms / 2).clamp(6, 28) as u64;
+            let ok = execute_action_held(&r.target, r.fixed_x, r.fixed_y, hold_ms);
+            self.exec_count += 1;
             self.jitter_seed = self.jitter_seed.wrapping_add(1);
             let wait = apply_jitter_ms(r.interval_ms, r.jitter_percent, self.jitter_seed);
             return (ok, wait);
@@ -392,14 +440,15 @@ impl EngineState {
                     return (true, 200);
                 }
                 if r.trigger == TriggerMode::Hold {
-                    // Hold 模式下点开始仅进入待命状态，真正连发由按住触发键驱动
+                    // Hold 模式下由按住触发键驱动，不应在后台空转
+                    self.stop_loop(None);
                     return (true, 100);
                 }
-                if r.max_count > 0 && self.exec_count >= r.max_count {
-                    self.stop_loop(Some("已达计次上限".to_string()));
+                if self.check_repeat_limits(r.max_count, r.max_duration_secs) {
                     return (true, 100);
                 }
-                let ok = execute_action(&r.target, r.fixed_x, r.fixed_y);
+                let hold_ms = (r.interval_ms / 2).clamp(6, 28) as u64;
+                let ok = execute_action_held(&r.target, r.fixed_x, r.fixed_y, hold_ms);
                 self.exec_count += 1;
                 self.jitter_seed = self.jitter_seed.wrapping_add(1);
                 let wait = apply_jitter_ms(r.interval_ms, r.jitter_percent, self.jitter_seed);
@@ -412,7 +461,8 @@ impl EngineState {
                 }
                 let idx = self.macro_index % profile.macro_steps.len();
                 let step = &profile.macro_steps[idx];
-                let ok = execute_action(&step.action, step.fixed_x, step.fixed_y);
+                let hold_ms = (step.delay_ms / 2).clamp(8, 30) as u64;
+                let ok = execute_action_held(&step.action, step.fixed_x, step.fixed_y, hold_ms);
                 self.macro_index = (idx + 1) % profile.macro_steps.len();
                 self.jitter_seed = self.jitter_seed.wrapping_add(1);
                 let wait = apply_jitter_ms(step.delay_ms.max(20), 5, self.jitter_seed);
@@ -497,36 +547,48 @@ fn send_key_up(_vk: u16) -> bool {
 
 /// 统一动作分发：支持 `mouse_left` / `mouse_right` / `mouse_middle` / `key:<Name>` / `gamepad:<Button>`。
 pub fn execute_action(action: &str, fixed_x: Option<i32>, fixed_y: Option<i32>) -> bool {
+    execute_action_held(action, fixed_x, fixed_y, 25)
+}
+
+pub fn execute_action_held(
+    action: &str,
+    fixed_x: Option<i32>,
+    fixed_y: Option<i32>,
+    hold_ms: u64,
+) -> bool {
     let trimmed = action.trim();
     if trimmed.eq_ignore_ascii_case("mouse_left") {
         #[cfg(windows)]
-        return crate::win32::input::send_mouse_click(
+        return crate::win32::input::send_mouse_click_held(
             crate::win32::input::MouseBtn::Left,
             fixed_x,
             fixed_y,
+            hold_ms,
         );
         #[cfg(not(windows))]
         {
-            let _ = (fixed_x, fixed_y);
+            let _ = (fixed_x, fixed_y, hold_ms);
             return true;
         }
     }
     if trimmed.eq_ignore_ascii_case("mouse_right") {
         #[cfg(windows)]
-        return crate::win32::input::send_mouse_click(
+        return crate::win32::input::send_mouse_click_held(
             crate::win32::input::MouseBtn::Right,
             fixed_x,
             fixed_y,
+            hold_ms,
         );
         #[cfg(not(windows))]
         return true;
     }
     if trimmed.eq_ignore_ascii_case("mouse_middle") {
         #[cfg(windows)]
-        return crate::win32::input::send_mouse_click(
+        return crate::win32::input::send_mouse_click_held(
             crate::win32::input::MouseBtn::Middle,
             fixed_x,
             fixed_y,
+            hold_ms,
         );
         #[cfg(not(windows))]
         return true;
@@ -534,10 +596,10 @@ pub fn execute_action(action: &str, fixed_x: Option<i32>, fixed_y: Option<i32>) 
     if let Some(key_name) = trimmed.strip_prefix("key:").or_else(|| trimmed.strip_prefix("KEY:")) {
         if let Some(vk) = parse_vk_code(key_name) {
             #[cfg(windows)]
-            return crate::win32::input::send_key_tap(vk, 30);
+            return crate::win32::input::send_key_tap(vk, hold_ms);
             #[cfg(not(windows))]
             {
-                let _ = vk;
+                let _ = (vk, hold_ms);
                 return true;
             }
         }
@@ -547,7 +609,7 @@ pub fn execute_action(action: &str, fixed_x: Option<i32>, fixed_y: Option<i32>) 
         .strip_prefix("gamepad:")
         .or_else(|| trimmed.strip_prefix("GAMEPAD:"))
     {
-        return crate::gamepad::tap_button(btn, 35);
+        return crate::gamepad::tap_button(btn, hold_ms.max(25));
     }
     false
 }

@@ -28,22 +28,28 @@ fn main() {
     let (ui_tx, ui_rx) = unbounded();
 
     // 启动核心自动化调度引擎
-    let _engine_handle = engine::spawn_engine(
+    let engine_handle = engine::spawn_engine(
         engine_rx,
         ui_tx.clone(),
         shared_profile.clone(),
         cfg.general.clone(),
     );
 
-    // 启动低级键鼠钩子（负责 Remap、Toggle Hold、Hold-to-Turbo、双击 Esc 急停）
-    let _hook_handle = win32::hooks::spawn_hook_thread(
+    // 启动低级键鼠钩子（负责 Remap、Toggle Hold、Hold-to-Turbo、双击 Esc 急停、前台窗口切换监听）
+    let hook_handle = win32::hooks::spawn_hook_thread(
         engine_tx.clone(),
         shared_profile.clone(),
         cfg.general.double_esc_panic,
     );
 
     // 运行不抢焦点悬浮 HUD 主循环（同时监听前台进程变化自动切预设）
-    ui::hud::run_hud(cfg, shared_profile, engine_tx, ui_rx);
+    ui::hud::run_hud(cfg, shared_profile, engine_tx.clone(), ui_rx);
+
+    // 优雅收尾：确保引擎释放所有长按锁定键并归还高精度定时器，钩子线程安全卸载
+    let _ = engine_tx.send(engine::EngineCommand::Shutdown);
+    win32::hooks::shutdown_hook_thread();
+    let _ = engine_handle.join();
+    let _ = hook_handle.join();
 }
 
 #[cfg(not(windows))]
