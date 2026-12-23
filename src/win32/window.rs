@@ -26,10 +26,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, MA_NOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MINIMIZE,
-    SW_SHOWNORMAL, WM_HOTKEY, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
+    GetWindowThreadProcessId, IsIconic, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+    ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+    MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MINIMIZE, SW_SHOWNORMAL, WM_HOTKEY, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
 };
 
 const HOTKEY_TOGGLE_ID: i32 = 0x1001;
@@ -39,6 +39,7 @@ static ALLOW_ACTIVATE: AtomicBool = AtomicBool::new(false);
 static HOTKEY_SENDER: OnceLock<crossbeam_channel::Sender<crate::engine::EngineCommand>> =
     OnceLock::new();
 static INSTANCE_MUTEX: Mutex<isize> = Mutex::new(0);
+static IS_ELEVATED_CACHE: OnceLock<bool> = OnceLock::new();
 
 pub struct SingleInstanceGuard;
 
@@ -72,11 +73,8 @@ pub fn enable_dpi_awareness() {
     }
 }
 
-pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+fn try_acquire_instance_mutex(attempts: usize) -> bool {
     let name = to_wide("Local\\InputPatcher.SingleInstance");
-    let is_relaunch = std::env::args().any(|a| a == "--relaunch");
-    let attempts = if is_relaunch { 25 } else { 1 };
-
     for attempt in 0..attempts {
         unsafe {
             if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
@@ -84,7 +82,7 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
                     if let Ok(mut guard) = INSTANCE_MUTEX.lock() {
                         *guard = handle.0 as isize;
                     }
-                    return Some(SingleInstanceGuard);
+                    return true;
                 }
                 let _ = CloseHandle(handle);
             }
@@ -93,7 +91,17 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
             std::thread::sleep(std::time::Duration::from_millis(120));
         }
     }
-    None
+    false
+}
+
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let is_relaunch = std::env::args().any(|a| a == "--relaunch");
+    let attempts = if is_relaunch { 25 } else { 1 };
+    if try_acquire_instance_mutex(attempts) {
+        Some(SingleInstanceGuard)
+    } else {
+        None
+    }
 }
 
 /// 切换悬浮窗是否允许获取输入焦点：
@@ -158,6 +166,55 @@ pub fn minimize_window(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+/// 检查窗口当前是否处于最小化状态（避免把 `-32000, -32000` 写入配置）
+pub fn is_window_minimized(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// 启动时将窗口钳制在最近显示器工作区内，防止断开副屏或修改 DPI 后窗口出屏。
+pub fn clamp_window_to_monitor(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        let mut cur = RECT::default();
+        if GetWindowRect(hwnd, &mut cur).is_err() {
+            return;
+        }
+        let w = (cur.right - cur.left).max(1);
+        let h = (cur.bottom - cur.top).max(1);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let max_x = (work.right - w).max(work.left);
+        let max_y = (work.bottom - h).max(work.top);
+        let clamped_x = cur.left.clamp(work.left, max_x);
+        let clamped_y = cur.top.clamp(work.top, max_y);
+        if clamped_x != cur.left || clamped_y != cur.top {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                clamped_x,
+                clamped_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -410,7 +467,7 @@ pub fn get_foreground_process_name() -> Option<String> {
 }
 
 pub fn is_elevated() -> bool {
-    unsafe {
+    *IS_ELEVATED_CACHE.get_or_init(|| unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
             return false;
@@ -427,7 +484,7 @@ pub fn is_elevated() -> bool {
         .is_ok();
         let _ = CloseHandle(token);
         ok && elev.TokenIsElevated != 0
-    }
+    })
 }
 
 /// 遇到管理员权限窗口触发 UIPI 拦截时，先释放单实例互斥锁再以管理员权限重启自身。
@@ -470,8 +527,8 @@ pub fn relaunch_as_admin() -> bool {
     };
 
     if !ok {
-        // 用户取消 UAC 时重新拿回单实例锁
-        let _ = acquire_single_instance();
+        // 用户取消 UAC 时重新拿回单实例锁（直接写回全局句柄，避免临时 Guard 立即 Drop 释放）
+        let _ = try_acquire_instance_mutex(1);
     }
     ok
 }

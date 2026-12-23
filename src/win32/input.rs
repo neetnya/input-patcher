@@ -7,7 +7,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -56,6 +57,16 @@ pub fn send_wheel(direction: ScrollDirection, amplitude: u32) -> bool {
 
 /// 注入鼠标点击；当提供 `fixed_x` / `fixed_y` 时先绝对定位到虚拟桌面坐标。
 pub fn send_mouse_click(btn: MouseBtn, fixed_x: Option<i32>, fixed_y: Option<i32>) -> bool {
+    send_mouse_click_held(btn, fixed_x, fixed_y, 20)
+}
+
+/// 注入鼠标点击并指定按下保持时长 `hold_ms`，高频连发时可缩短保持时间以保证节奏准确。
+pub fn send_mouse_click_held(
+    btn: MouseBtn,
+    fixed_x: Option<i32>,
+    fixed_y: Option<i32>,
+    hold_ms: u64,
+) -> bool {
     let (down_flag, up_flag) = match btn {
         MouseBtn::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         MouseBtn::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -104,15 +115,43 @@ pub fn send_mouse_click(btn: MouseBtn, fixed_x: Option<i32>, fixed_y: Option<i32
         if s1 != 1 {
             return false;
         }
-        thread::sleep(Duration::from_millis(20));
+        let hold = hold_ms.clamp(4, 50);
+        thread::sleep(Duration::from_millis(hold));
         SendInput(&[up], size_of::<INPUT>() as i32) == 1
     }
 }
 
-/// 通过硬件扫描码（`KEYEVENTF_SCANCODE`）注入按键按下或抬起，兼容 DirectInput / Unity / UE 游戏。
+/// 通过硬件扫描码（`KEYEVENTF_SCANCODE`）注入按键按下或抬起，兼容 DirectInput / Unity / UE 游戏；
+/// 若目标为鼠标侧键（`XButton1` / `XButton2`）则自动转为鼠标侧键注入，若无对应扫描码则回退至虚拟键码模式。
 pub fn send_key_scancode(vk: u16, key_up: bool) -> bool {
+    if vk == 0x05 || vk == 0x06 {
+        let xbtn = if vk == 0x05 { 1u32 } else { 2u32 };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: xbtn,
+                    dwFlags: if key_up {
+                        MOUSEEVENTF_XUP
+                    } else {
+                        MOUSEEVENTF_XDOWN
+                    },
+                    time: 0,
+                    dwExtraInfo: INJECTED_MAGIC,
+                },
+            },
+        };
+        return unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 };
+    }
+
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
-    let mut flags = KEYEVENTF_SCANCODE;
+    let mut flags = if scan != 0 {
+        KEYEVENTF_SCANCODE
+    } else {
+        Default::default()
+    };
     if is_extended_vk(vk) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
@@ -124,7 +163,11 @@ pub fn send_key_scancode(vk: u16, key_up: bool) -> bool {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: Default::default(),
+                wVk: if scan != 0 {
+                    Default::default()
+                } else {
+                    VIRTUAL_KEY(vk)
+                },
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
@@ -136,12 +179,13 @@ pub fn send_key_scancode(vk: u16, key_up: bool) -> bool {
     unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
 }
 
-/// 完整敲击一次按键，按下与抬起之间保留 `hold_ms`（推荐 25~40ms），防止游戏帧循环漏检。
+/// 完整敲击一次按键，按下与抬起之间保留 `hold_ms`，防止游戏帧循环漏检。
 pub fn send_key_tap(vk: u16, hold_ms: u64) -> bool {
     if !send_key_scancode(vk, false) {
         return false;
     }
-    thread::sleep(Duration::from_millis(hold_ms));
+    let hold = hold_ms.clamp(4, 50);
+    thread::sleep(Duration::from_millis(hold));
     send_key_scancode(vk, true)
 }
 
@@ -151,6 +195,7 @@ fn is_extended_vk(vk: u16) -> bool {
         0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
             | 0x2D  // Insert
             | 0x2E  // Delete
+            | 0x6F  // Num/ (VK_DIVIDE)
             | 0xA3  // RCtrl
             | 0xA5  // RAlt
     )
@@ -160,10 +205,10 @@ fn to_virtual_desktop_abs(x: i32, y: i32) -> (i32, i32) {
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        let nx = (((x - vx) as i64 * 65535) / vw as i64) as i32;
-        let ny = (((y - vy) as i64 * 65535) / vh as i64) as i32;
+        let vw = (GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1).max(1) as i64;
+        let vh = (GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1).max(1) as i64;
+        let nx = (((x - vx) as i64 * 65535 + vw / 2) / vw) as i32;
+        let ny = (((y - vy) as i64 * 65535 + vh / 2) / vh) as i32;
         (nx, ny)
     }
 }

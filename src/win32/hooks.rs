@@ -1,24 +1,97 @@
 use crate::config::{parse_vk_code, vk_to_key_name, ProfileConfig, ProfileMode, TriggerMode};
 use crate::engine::EngineCommand;
 use crate::win32::input::INJECTED_MAGIC;
-use crate::win32::window::is_cursor_over_window;
+use crate::win32::window::{get_foreground_process_name, is_cursor_over_window};
 use crossbeam_channel::Sender;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use std::time::Instant;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
+
+#[derive(Default)]
+struct CompiledToggleHold {
+    trigger_vk: u16,
+    target_vk: u16,
+    cancel_vks: Vec<u16>,
+}
+
+struct CompiledRemap {
+    from_vk: u16,
+    action: String,
+    fixed_x: Option<i32>,
+    fixed_y: Option<i32>,
+}
+
+/// 预编译后的钩子规则表：全部采用纯整数 VK 码，避免低级钩子回调热路径上进行任何字符串解析或堆分配。
+#[derive(Default)]
+struct CompiledHookRules {
+    hold_turbo_vk: Option<u16>,
+    toggle_holds: Vec<CompiledToggleHold>,
+    remaps: Vec<CompiledRemap>,
+}
+
+impl CompiledHookRules {
+    fn from_profile(profile: Option<&ProfileConfig>) -> Self {
+        let Some(p) = profile else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        if p.mode == ProfileMode::Repeat && p.repeat.trigger == TriggerMode::Hold {
+            out.hold_turbo_vk = p.repeat.hold_trigger_key.as_deref().and_then(parse_vk_code);
+        }
+        if p.mode == ProfileMode::KeyPatch {
+            for rule in &p.toggle_holds {
+                if let (Some(trigger_vk), Some(target_vk)) =
+                    (parse_vk_code(&rule.trigger), parse_vk_code(&rule.target))
+                {
+                    let cancel_vks = rule
+                        .cancel_keys
+                        .iter()
+                        .filter_map(|k| parse_vk_code(k))
+                        .collect();
+                    out.toggle_holds.push(CompiledToggleHold {
+                        trigger_vk,
+                        target_vk,
+                        cancel_vks,
+                    });
+                }
+            }
+            for rule in &p.remaps {
+                if let Some(from_vk) = parse_vk_code(&rule.from) {
+                    out.remaps.push(CompiledRemap {
+                        from_vk,
+                        action: rule.to.clone(),
+                        fixed_x: rule.fixed_x,
+                        fixed_y: rule.fixed_y,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+type UiWakeupFn = Box<dyn Fn() + Send + Sync>;
+
+struct ForegroundListener {
+    tx: Sender<String>,
+    wakeup: UiWakeupFn,
+}
 
 struct HookContext {
     engine_tx: Sender<EngineCommand>,
-    profile: Arc<RwLock<Option<ProfileConfig>>>,
+    compiled: RwLock<CompiledHookRules>,
     double_esc_panic: AtomicBool,
     /// 用户主动开关：是否启用被动补丁规则（转译 / 长按锁 / 按住连发）
     hooks_armed: AtomicBool,
@@ -27,9 +100,46 @@ struct HookContext {
     boot_time: Instant,
     last_esc_ms: AtomicU64,
     hold_turbo_down: AtomicBool,
+    /// 物理按键按下状态位图，用于过滤 Windows 自动重复（Auto-Repeat）的 WM_KEYDOWN
+    key_down: [AtomicBool; 256],
+    hook_tid: AtomicU32,
 }
 
 static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
+static FG_LISTENER: OnceLock<ForegroundListener> = OnceLock::new();
+
+pub fn register_foreground_listener(tx: Sender<String>, wakeup: impl Fn() + Send + Sync + 'static) {
+    let _ = FG_LISTENER.set(ForegroundListener {
+        tx,
+        wakeup: Box::new(wakeup),
+    });
+}
+
+pub fn refresh_compiled_rules(profile: Option<&ProfileConfig>) {
+    if let Some(ctx) = HOOK_CTX.get() {
+        let next = CompiledHookRules::from_profile(profile);
+        if let Ok(mut guard) = ctx.compiled.write() {
+            *guard = next;
+        }
+    }
+}
+
+pub fn reset_hold_turbo_down() {
+    if let Some(ctx) = HOOK_CTX.get() {
+        ctx.hold_turbo_down.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn shutdown_hook_thread() {
+    if let Some(ctx) = HOOK_CTX.get() {
+        let tid = ctx.hook_tid.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
 
 pub fn set_double_esc_panic(enabled: bool) {
     if let Some(ctx) = HOOK_CTX.get() {
@@ -179,20 +289,32 @@ pub fn spawn_hook_thread(
     profile: Arc<RwLock<Option<ProfileConfig>>>,
     double_esc_panic: bool,
 ) -> JoinHandle<()> {
+    let initial_rules = profile
+        .read()
+        .ok()
+        .map(|g| CompiledHookRules::from_profile(g.as_ref()))
+        .unwrap_or_default();
+
     let _ = HOOK_CTX.set(HookContext {
         engine_tx,
-        profile,
+        compiled: RwLock::new(initial_rules),
         double_esc_panic: AtomicBool::new(double_esc_panic),
         hooks_armed: AtomicBool::new(true),
         hooks_suspended: AtomicBool::new(false),
         boot_time: Instant::now(),
         last_esc_ms: AtomicU64::new(0),
         hold_turbo_down: AtomicBool::new(false),
+        key_down: std::array::from_fn(|_| AtomicBool::new(false)),
+        hook_tid: AtomicU32::new(0),
     });
 
     thread::Builder::new()
         .name("InputPatcher.Hooks".to_string())
         .spawn(move || unsafe {
+            if let Some(ctx) = HOOK_CTX.get() {
+                ctx.hook_tid.store(GetCurrentThreadId(), Ordering::Release);
+            }
+
             let hmod = GetModuleHandleW(None)
                 .map(HINSTANCE::from)
                 .unwrap_or_default();
@@ -200,6 +322,15 @@ pub fn spawn_hook_thread(
                 .unwrap_or(HHOOK::default());
             let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0)
                 .unwrap_or(HHOOK::default());
+            let fg_hook: HWINEVENTHOOK = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -207,6 +338,9 @@ pub fn spawn_hook_thread(
                 DispatchMessageW(&msg);
             }
 
+            if !fg_hook.is_invalid() {
+                let _ = UnhookWinEvent(fg_hook);
+            }
             if !kb_hook.0.is_null() {
                 let _ = UnhookWindowsHookEx(kb_hook);
             }
@@ -215,6 +349,23 @@ pub fn spawn_hook_thread(
             }
         })
         .expect("failed to spawn hook thread")
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if let Some(listener) = FG_LISTENER.get() {
+        if let Some(proc_name) = get_foreground_process_name() {
+            let _ = listener.tx.send(proc_name);
+            (listener.wakeup)();
+        }
+    }
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -234,11 +385,25 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let is_down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
     let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
 
-    // 1. 双击 Esc 紧急全停（400ms 内连续按两次）
-    if ctx.double_esc_panic.load(Ordering::Relaxed) && is_down && vk == 0x1B {
+    let is_fresh_down = if (vk as usize) < 256 {
+        if is_down {
+            !ctx.key_down[vk as usize].swap(true, Ordering::Relaxed)
+        } else if is_up {
+            ctx.key_down[vk as usize].store(false, Ordering::Relaxed);
+            false
+        } else {
+            false
+        }
+    } else {
+        is_down
+    };
+
+    // 1. 双击 Esc 紧急全停（仅上升沿计数，避免按住 Esc 触发系统自动连发而误急停）
+    if ctx.double_esc_panic.load(Ordering::Relaxed) && is_fresh_down && vk == 0x1B {
         let now_ms = ctx.boot_time.elapsed().as_millis() as u64;
         let prev = ctx.last_esc_ms.swap(now_ms, Ordering::Relaxed);
         if prev > 0 && now_ms.saturating_sub(prev) <= 400 {
+            ctx.hold_turbo_down.store(false, Ordering::Relaxed);
             let _ = ctx.engine_tx.send(EngineCommand::StopAll {
                 reason: Some("双击 Esc 已急停".to_string()),
             });
@@ -249,56 +414,45 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    let Ok(guard) = ctx.profile.try_read() else {
-        return CallNextHookEx(None, code, wparam, lparam);
-    };
-    let Some(profile) = guard.as_ref() else {
+    let Ok(rules) = ctx.compiled.try_read() else {
         return CallNextHookEx(None, code, wparam, lparam);
     };
 
     // 2. Hold-to-Turbo（仅在「通用连发 + 按住触发」模式下生效）
-    if profile.mode == ProfileMode::Repeat && profile.repeat.trigger == TriggerMode::Hold {
-        if let Some(ref trig) = profile.repeat.hold_trigger_key {
-            if parse_vk_code(trig) == Some(vk) {
-                if is_down && !ctx.hold_turbo_down.swap(true, Ordering::Relaxed) {
-                    let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
-                } else if is_up && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
-                    let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
-                }
-                return LRESULT(1);
+    if rules.hold_turbo_vk == Some(vk) {
+        if is_down && !ctx.hold_turbo_down.swap(true, Ordering::Relaxed) {
+            let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
+        } else if is_up && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
+            let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+        }
+        return LRESULT(1);
+    }
+
+    // 3. Toggle Hold & Quick Remap（仅在「键位补丁」模式下生效，屏蔽 Auto-Repeat 误触发）
+    for rule in &rules.toggle_holds {
+        if is_fresh_down && rule.cancel_vks.contains(&vk) {
+            let _ = ctx.engine_tx.send(EngineCommand::ReleaseAllHolds);
+        }
+        if rule.trigger_vk == vk {
+            if is_fresh_down {
+                let _ = ctx
+                    .engine_tx
+                    .send(EngineCommand::ToggleKeyHold { vk: rule.target_vk });
             }
+            return LRESULT(1);
         }
     }
 
-    // 3. Toggle Hold & Quick Remap（仅在「键位补丁」模式下生效）
-    if profile.mode == ProfileMode::KeyPatch {
-        for rule in &profile.toggle_holds {
-            if is_down && rule.cancel_keys.iter().any(|k| parse_vk_code(k) == Some(vk)) {
-                let _ = ctx.engine_tx.send(EngineCommand::ReleaseAllHolds);
+    for rule in &rules.remaps {
+        if rule.from_vk == vk {
+            if is_fresh_down {
+                let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
+                    action: rule.action.clone(),
+                    fixed_x: rule.fixed_x,
+                    fixed_y: rule.fixed_y,
+                });
             }
-            if parse_vk_code(&rule.trigger) == Some(vk) {
-                if is_down {
-                    if let Some(target_vk) = parse_vk_code(&rule.target) {
-                        let _ = ctx
-                            .engine_tx
-                            .send(EngineCommand::ToggleKeyHold { vk: target_vk });
-                    }
-                }
-                return LRESULT(1);
-            }
-        }
-
-        for rule in &profile.remaps {
-            if parse_vk_code(&rule.from) == Some(vk) {
-                if is_down {
-                    let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
-                        action: rule.to.clone(),
-                        fixed_x: rule.fixed_x,
-                        fixed_y: rule.fixed_y,
-                    });
-                }
-                return LRESULT(1);
-            }
+            return LRESULT(1);
         }
     }
 
@@ -335,41 +489,45 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     };
     let is_down = msg == WM_XBUTTONDOWN;
 
-    let Ok(guard) = ctx.profile.try_read() else {
-        return CallNextHookEx(None, code, wparam, lparam);
-    };
-    let Some(profile) = guard.as_ref() else {
+    let Ok(rules) = ctx.compiled.try_read() else {
         return CallNextHookEx(None, code, wparam, lparam);
     };
 
-    if profile.mode == ProfileMode::Repeat && profile.repeat.trigger == TriggerMode::Hold {
-        if let Some(ref trig) = profile.repeat.hold_trigger_key {
-            if parse_vk_code(trig) == Some(vk) {
-                if is_down && !ctx.hold_turbo_down.swap(true, Ordering::Relaxed) {
-                    let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
-                } else if !is_down && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
-                    let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
-                }
-                return LRESULT(1);
+    if rules.hold_turbo_vk == Some(vk) {
+        if is_down && !ctx.hold_turbo_down.swap(true, Ordering::Relaxed) {
+            let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
+        } else if !is_down && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
+            let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+        }
+        return LRESULT(1);
+    }
+
+    for rule in &rules.toggle_holds {
+        if is_down && rule.cancel_vks.contains(&vk) {
+            let _ = ctx.engine_tx.send(EngineCommand::ReleaseAllHolds);
+        }
+        if rule.trigger_vk == vk {
+            if is_down {
+                let _ = ctx
+                    .engine_tx
+                    .send(EngineCommand::ToggleKeyHold { vk: rule.target_vk });
             }
+            return LRESULT(1);
         }
     }
 
-    if profile.mode == ProfileMode::KeyPatch {
-        for rule in &profile.remaps {
-            if parse_vk_code(&rule.from) == Some(vk) {
-                if is_down {
-                    let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
-                        action: rule.to.clone(),
-                        fixed_x: rule.fixed_x,
-                        fixed_y: rule.fixed_y,
-                    });
-                }
-                return LRESULT(1);
+    for rule in &rules.remaps {
+        if rule.from_vk == vk {
+            if is_down {
+                let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
+                    action: rule.action.clone(),
+                    fixed_x: rule.fixed_x,
+                    fixed_y: rule.fixed_y,
+                });
             }
+            return LRESULT(1);
         }
     }
 
-    let _ = Duration::from_millis(0);
     CallNextHookEx(None, code, wparam, lparam)
 }
