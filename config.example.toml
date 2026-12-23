@@ -1,0 +1,100 @@
+# 全局通用设置
+[general]
+# 全局启停热键（当前支持 Ctrl+Shift+<Key>）
+toggle_hotkey = "S"
+# 悬停在悬浮面板上时自动暂停注入（沿用原 AutoScroll 习惯）
+pause_on_hover_hud = true
+# 连续按两次 Esc 立即中止所有自动化与长按锁定
+double_esc_panic = true
+# 切换目标窗口时自动暂停托管循环并释放长按锁定
+release_on_window_change = true
+# 悬浮窗上次位置（可选，留空自动居中）
+# hud_x = 200
+# hud_y = 200
+
+# ==============================================================================
+# 预设 1：Telegram 自动滚轮（与原 AutoScroll 完全兼容的参数体验）
+# ==============================================================================
+[[profiles]]
+name = "Telegram 自动滚轮"
+# 进程名白名单（不区分大小写，留空表示全局手动模式）
+processes = ["Telegram.exe"]
+# 初始模式：scroll / repeat / macro
+mode = "scroll"
+
+[profiles.scroll]
+# 速度档位 1~40（默认 22 = 192ms，与原版完全一致）
+speed = 22
+# 单次滚动幅度 1~20 刻度（1 刻度 = WHEEL_DELTA 120）
+amplitude = 5
+# 方向：down / up / left / right
+direction = "down"
+
+# ==============================================================================
+# 预设 2：Galgame 交互补丁（回车转鼠标左键 + 无视语音自动推进）
+# ==============================================================================
+[[profiles]]
+name = "Galgame 补丁"
+processes = ["siglusengine.exe", "BGI.exe", "krkr.exe"]
+mode = "repeat"
+
+[profiles.repeat]
+# 动作目标：mouse_left / mouse_right / key:<KeyName>
+target = "mouse_left"
+# 间隔毫秒（可随时在悬浮窗滑块微调）
+interval_ms = 650
+# 触发方式：toggle（点开始持续跑）/ hold（按住触发键时连发）
+trigger = "toggle"
+# 随机时间抖动百分比（0~30）
+jitter_percent = 10
+# 固定点击坐标（可选，不填则点击当前鼠标位置）
+# fixed_x = 960
+# fixed_y = 850
+
+# 临时键位转译：按回车或空格直接模拟点击鼠标左键
+[[profiles.remaps]]
+from = "Enter"
+to = "mouse_left"
+# fixed_x = 960
+# fixed_y = 850
+
+[[profiles.remaps]]
+from = "Space"
+to = "mouse_left"
+
+# ==============================================================================
+# 预设 3：RPG / 动作游戏（Shift 冲刺长按锁定 + 商店批量出售连发）
+# ==============================================================================
+[[profiles]]
+name = "RPG 游戏补丁"
+processes = ["eldenring.exe", "MonsterHunterWorld.exe"]
+mode = "repeat"
+
+[profiles.repeat]
+# 按住 F 键时每秒连发 12 次 E（或开启 gamepad 特性后用 gamepad:A）
+target = "key:E"
+interval_ms = 80
+trigger = "hold"
+hold_trigger_key = "F"
+jitter_percent = 15
+# 最大连发次数（0 表示不限）
+max_count = 0
+
+# 长按锁定：按一下 LShift 锁定冲刺，再按一下或按 Esc 自动松开
+[[profiles.toggle_holds]]
+trigger = "LShift"
+target = "LShift"
+cancel_keys = ["Esc", "Tab"]
+
+# 2~5 步微型动作串示例（切换到 macro 模式启用）：按 A/Enter -> 等 120ms -> 按下方向键 -> 确认
+[[profiles.macro_steps]]
+action = "key:Enter"
+delay_ms = 120
+
+[[profiles.macro_steps]]
+action = "key:Down"
+delay_ms = 100
+
+[[profiles.macro_steps]]
+action = "key:Enter"
+delay_ms = 180

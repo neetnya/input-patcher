@@ -1,0 +1,553 @@
+use crate::config::{
+    apply_jitter_ms, compute_scroll_interval_ms, parse_vk_code, GeneralConfig, ProfileConfig,
+    ProfileMode, ScrollDirection, TriggerMode,
+};
+use crossbeam_channel::{Receiver, Sender};
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// 发送给引擎的控制命令（来自悬浮窗 UI 或低级钩子线程）。
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    /// 设置自身 HUD 句柄（用于悬停面板自停）
+    SetHudHwnd(isize),
+    /// 启停当前托管循环（Scroll / Toggle Repeat / Macro）
+    ToggleRunning,
+    /// 显式停止一切（包括所有长按锁定）
+    StopAll { reason: Option<String> },
+    /// 切换当前活跃预设（手动或进程自动切换）
+    ProfileUpdated,
+    /// 运行时更新全局设置（如悬停自停）
+    UpdateGeneral(GeneralConfig),
+    /// 按住连发（Hold-to-Turbo）状态变化
+    SetHoldTurbo(bool),
+    /// 切换某个目标键的长按锁定（Toggle Hold）
+    ToggleKeyHold { vk: u16 },
+    /// 释放所有长按锁定键（按 Esc/Tab 或切窗时调用）
+    ReleaseAllHolds,
+    /// 立即执行一次单发动作（用于 Quick Remap，如 Enter -> 鼠标左键）
+    FireOnce {
+        action: String,
+        fixed_x: Option<i32>,
+        fixed_y: Option<i32>,
+    },
+    /// 退出后台线程
+    Shutdown,
+}
+
+/// 引擎推给悬浮窗 UI 的状态更新。
+#[derive(Debug, Clone)]
+pub struct UiStatus {
+    pub running: bool,
+    pub hold_turbo_active: bool,
+    pub held_key_count: usize,
+    pub advisory: Option<String>,
+    pub is_error: bool,
+    pub needs_elevation: bool,
+}
+
+impl Default for UiStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            hold_turbo_active: false,
+            held_key_count: 0,
+            advisory: None,
+            is_error: false,
+            needs_elevation: false,
+        }
+    }
+}
+
+pub fn spawn_engine(
+    rx: Receiver<EngineCommand>,
+    ui_tx: Sender<UiStatus>,
+    shared_profile: Arc<RwLock<Option<ProfileConfig>>>,
+    general: GeneralConfig,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("InputPatcher.Engine".to_string())
+        .spawn(move || {
+            let mut engine = EngineState::new(ui_tx, shared_profile, general);
+            engine.run_loop(rx);
+        })
+        .expect("failed to spawn engine thread")
+}
+
+struct EngineState {
+    ui_tx: Sender<UiStatus>,
+    shared_profile: Arc<RwLock<Option<ProfileConfig>>>,
+    general: GeneralConfig,
+    hud_hwnd: isize,
+    running: bool,
+    hold_turbo_active: bool,
+    held_vks: HashSet<u16>,
+    fail_streak: u32,
+    hover_paused: bool,
+    hi_res_timer: bool,
+    exec_count: u64,
+    macro_index: usize,
+    started_at: Option<Instant>,
+    jitter_seed: u64,
+    last_advisory: Option<(String, bool, bool)>,
+}
+
+impl EngineState {
+    fn new(
+        ui_tx: Sender<UiStatus>,
+        shared_profile: Arc<RwLock<Option<ProfileConfig>>>,
+        general: GeneralConfig,
+    ) -> Self {
+        Self {
+            ui_tx,
+            shared_profile,
+            general,
+            hud_hwnd: 0,
+            running: false,
+            hold_turbo_active: false,
+            held_vks: HashSet::new(),
+            fail_streak: 0,
+            hover_paused: false,
+            hi_res_timer: false,
+            exec_count: 0,
+            macro_index: 0,
+            started_at: None,
+            jitter_seed: 0x1234_5678_9ABC_DEF0,
+            last_advisory: None,
+        }
+    }
+
+    fn is_loop_active(&self) -> bool {
+        self.running || self.hold_turbo_active
+    }
+
+    fn emit_ui(&self) {
+        let (advisory, is_error, needs_elevation) = match &self.last_advisory {
+            Some((msg, err, elev)) => (Some(msg.clone()), *err, *elev),
+            None => (None, false, false),
+        };
+        let _ = self.ui_tx.send(UiStatus {
+            running: self.running,
+            hold_turbo_active: self.hold_turbo_active,
+            held_key_count: self.held_vks.len(),
+            advisory,
+            is_error,
+            needs_elevation,
+        });
+    }
+
+    fn set_advisory(&mut self, msg: Option<String>, is_error: bool, needs_elevation: bool) {
+        let next = msg.map(|m| (m, is_error, needs_elevation));
+        if self.last_advisory != next {
+            self.last_advisory = next;
+            self.emit_ui();
+        }
+    }
+
+    fn set_hi_res(&mut self, want: bool) {
+        if want == self.hi_res_timer {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if want {
+                crate::win32::window::begin_high_res_timer();
+            } else {
+                crate::win32::window::end_high_res_timer();
+            }
+        }
+        self.hi_res_timer = want;
+    }
+
+    fn release_all_holds(&mut self) {
+        if self.held_vks.is_empty() {
+            return;
+        }
+        let vks: Vec<u16> = self.held_vks.drain().collect();
+        for vk in vks {
+            send_key_up(vk);
+        }
+        self.emit_ui();
+    }
+
+    fn stop_loop(&mut self, reason: Option<String>) {
+        self.running = false;
+        self.hold_turbo_active = false;
+        self.fail_streak = 0;
+        self.hover_paused = false;
+        self.exec_count = 0;
+        self.macro_index = 0;
+        self.started_at = None;
+        self.set_hi_res(false);
+        self.last_advisory = reason.map(|m| (m, false, false));
+        self.emit_ui();
+    }
+
+    fn handle_command(&mut self, cmd: EngineCommand, next_tick: &mut Instant) -> bool {
+        match cmd {
+            EngineCommand::SetHudHwnd(hwnd) => {
+                self.hud_hwnd = hwnd;
+            }
+            EngineCommand::ToggleRunning => {
+                let active_profile = self.shared_profile.read().ok().and_then(|g| g.clone());
+                let Some(profile) = active_profile else {
+                    self.stop_loop(Some("请先新建预设".to_string()));
+                    return true;
+                };
+                let is_hook_only = profile.mode == ProfileMode::KeyPatch
+                    || (profile.mode == ProfileMode::Repeat
+                        && profile.repeat.trigger == TriggerMode::Hold);
+                if is_hook_only {
+                    if self.running {
+                        self.stop_loop(None);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let armed = crate::win32::hooks::toggle_hooks_armed();
+                        if !armed {
+                            self.release_all_holds();
+                        }
+                    }
+                    self.emit_ui();
+                } else if self.running {
+                    self.stop_loop(None);
+                } else {
+                    self.running = true;
+                    self.fail_streak = 0;
+                    self.exec_count = 0;
+                    self.macro_index = 0;
+                    self.started_at = Some(Instant::now());
+                    self.last_advisory = None;
+                    *next_tick = Instant::now();
+                    self.emit_ui();
+                }
+            }
+            EngineCommand::StopAll { reason } => {
+                self.release_all_holds();
+                self.stop_loop(reason);
+            }
+            EngineCommand::ProfileUpdated => {
+                // 参数变更或切预设时立即刷新节拍；若已清空所有预设则安全停机
+                self.macro_index = 0;
+                let has_profile = self
+                    .shared_profile
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|_| ()))
+                    .is_some();
+                if !has_profile {
+                    self.release_all_holds();
+                    self.stop_loop(None);
+                } else {
+                    *next_tick = Instant::now();
+                    self.emit_ui();
+                }
+            }
+            EngineCommand::UpdateGeneral(general) => {
+                self.general = general;
+                if !self.general.pause_on_hover_hud && self.hover_paused {
+                    self.hover_paused = false;
+                    self.set_advisory(None, false, false);
+                    *next_tick = Instant::now();
+                }
+            }
+            EngineCommand::SetHoldTurbo(active) => {
+                if self.hold_turbo_active != active {
+                    self.hold_turbo_active = active;
+                    if active {
+                        self.exec_count = 0;
+                        self.started_at = Some(Instant::now());
+                        *next_tick = Instant::now();
+                    } else if !self.running {
+                        self.set_hi_res(false);
+                    }
+                    self.emit_ui();
+                }
+            }
+            EngineCommand::ToggleKeyHold { vk } => {
+                if self.held_vks.remove(&vk) {
+                    send_key_up(vk);
+                } else {
+                    if send_key_down(vk) {
+                        self.held_vks.insert(vk);
+                    }
+                }
+                self.emit_ui();
+            }
+            EngineCommand::ReleaseAllHolds => {
+                self.release_all_holds();
+            }
+            EngineCommand::FireOnce {
+                action,
+                fixed_x,
+                fixed_y,
+            } => {
+                let _ = execute_action(&action, fixed_x, fixed_y);
+            }
+            EngineCommand::Shutdown => {
+                self.release_all_holds();
+                self.set_hi_res(false);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run_loop(&mut self, rx: Receiver<EngineCommand>) {
+        let mut next_tick = Instant::now();
+
+        loop {
+            if !self.is_loop_active() {
+                match rx.recv() {
+                    Ok(cmd) => {
+                        if !self.handle_command(cmd, &mut next_tick) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+                continue;
+            }
+
+            let now = Instant::now();
+            if now < next_tick {
+                let wait = next_tick.saturating_duration_since(now);
+                match rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        if !self.handle_command(cmd, &mut next_tick) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                // 先非阻塞清空待处理命令
+                while let Ok(cmd) = rx.try_recv() {
+                    if !self.handle_command(cmd, &mut next_tick) {
+                        return;
+                    }
+                }
+                if !self.is_loop_active() {
+                    continue;
+                }
+            }
+
+            // 鼠标悬停在自身悬浮面板上时自动暂停（仅托管模式生效，避免误滚或误点自己）
+            if self.general.pause_on_hover_hud && is_cursor_over_hud(self.hud_hwnd) {
+                if !self.hover_paused {
+                    self.hover_paused = true;
+                    self.fail_streak = 0;
+                    self.set_advisory(Some("悬停暂停".to_string()), false, false);
+                }
+                next_tick = Instant::now() + Duration::from_millis(80);
+                continue;
+            } else if self.hover_paused {
+                self.hover_paused = false;
+                self.set_advisory(None, false, false);
+                next_tick = Instant::now();
+            }
+
+            let Some(profile) = self.shared_profile.read().ok().and_then(|g| g.clone()) else {
+                self.stop_loop(None);
+                continue;
+            };
+
+            let (ok, interval_ms) = self.execute_profile_step(&profile);
+            self.report_send_result(ok);
+
+            if !self.is_loop_active() {
+                continue;
+            }
+
+            self.set_hi_res(interval_ms <= 100);
+            next_tick = Instant::now() + Duration::from_millis(interval_ms as u64);
+        }
+    }
+
+    fn execute_profile_step(&mut self, profile: &ProfileConfig) -> (bool, u32) {
+        // Hold-to-Turbo 优先于当前显示模式，方便在任何时候按住连发
+        if self.hold_turbo_active {
+            let r = &profile.repeat;
+            let ok = execute_action(&r.target, r.fixed_x, r.fixed_y);
+            self.jitter_seed = self.jitter_seed.wrapping_add(1);
+            let wait = apply_jitter_ms(r.interval_ms, r.jitter_percent, self.jitter_seed);
+            return (ok, wait);
+        }
+
+        match profile.mode {
+            ProfileMode::Scroll => {
+                let s = &profile.scroll;
+                let ok = send_scroll(s.direction, s.amplitude);
+                let wait = compute_scroll_interval_ms(s.speed);
+                (ok, wait)
+            }
+            ProfileMode::Repeat => {
+                let r = &profile.repeat;
+                if r.target.trim().is_empty() {
+                    self.stop_loop(Some("请先设置连发目标".to_string()));
+                    return (true, 200);
+                }
+                if r.trigger == TriggerMode::Hold {
+                    // Hold 模式下点开始仅进入待命状态，真正连发由按住触发键驱动
+                    return (true, 100);
+                }
+                if r.max_count > 0 && self.exec_count >= r.max_count {
+                    self.stop_loop(Some("已达计次上限".to_string()));
+                    return (true, 100);
+                }
+                let ok = execute_action(&r.target, r.fixed_x, r.fixed_y);
+                self.exec_count += 1;
+                self.jitter_seed = self.jitter_seed.wrapping_add(1);
+                let wait = apply_jitter_ms(r.interval_ms, r.jitter_percent, self.jitter_seed);
+                (ok, wait)
+            }
+            ProfileMode::Macro => {
+                if profile.macro_steps.is_empty() {
+                    self.stop_loop(Some("未配置动作步骤".to_string()));
+                    return (true, 200);
+                }
+                let idx = self.macro_index % profile.macro_steps.len();
+                let step = &profile.macro_steps[idx];
+                let ok = execute_action(&step.action, step.fixed_x, step.fixed_y);
+                self.macro_index = (idx + 1) % profile.macro_steps.len();
+                self.jitter_seed = self.jitter_seed.wrapping_add(1);
+                let wait = apply_jitter_ms(step.delay_ms.max(20), 5, self.jitter_seed);
+                (ok, wait)
+            }
+            ProfileMode::KeyPatch => {
+                // 键位补丁模式由低级钩子驱动，不运行定时循环
+                self.stop_loop(None);
+                (true, 100)
+            }
+        }
+    }
+
+    fn report_send_result(&mut self, ok: bool) {
+        if !ok {
+            self.fail_streak += 1;
+            if self.fail_streak == 2 {
+                #[cfg(windows)]
+                let need_elev = !crate::win32::window::is_elevated();
+                #[cfg(not(windows))]
+                let need_elev = false;
+
+                let msg = if need_elev {
+                    "目标为管理员窗口 · 点击提权"
+                } else {
+                    "无法向该窗口注入输入"
+                };
+                self.set_advisory(Some(msg.to_string()), true, need_elev);
+            }
+            return;
+        }
+        if self.fail_streak > 0 {
+            self.fail_streak = 0;
+            self.set_advisory(None, false, false);
+        }
+    }
+}
+
+fn is_cursor_over_hud(_hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        crate::win32::window::is_cursor_over_window(_hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn send_scroll(_dir: ScrollDirection, _amplitude: u32) -> bool {
+    #[cfg(windows)]
+    {
+        crate::win32::input::send_wheel(_dir, _amplitude)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn send_key_down(_vk: u16) -> bool {
+    #[cfg(windows)]
+    {
+        crate::win32::input::send_key_scancode(_vk, false)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn send_key_up(_vk: u16) -> bool {
+    #[cfg(windows)]
+    {
+        crate::win32::input::send_key_scancode(_vk, true)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// 统一动作分发：支持 `mouse_left` / `mouse_right` / `mouse_middle` / `key:<Name>` / `gamepad:<Button>`。
+pub fn execute_action(action: &str, fixed_x: Option<i32>, fixed_y: Option<i32>) -> bool {
+    let trimmed = action.trim();
+    if trimmed.eq_ignore_ascii_case("mouse_left") {
+        #[cfg(windows)]
+        return crate::win32::input::send_mouse_click(
+            crate::win32::input::MouseBtn::Left,
+            fixed_x,
+            fixed_y,
+        );
+        #[cfg(not(windows))]
+        {
+            let _ = (fixed_x, fixed_y);
+            return true;
+        }
+    }
+    if trimmed.eq_ignore_ascii_case("mouse_right") {
+        #[cfg(windows)]
+        return crate::win32::input::send_mouse_click(
+            crate::win32::input::MouseBtn::Right,
+            fixed_x,
+            fixed_y,
+        );
+        #[cfg(not(windows))]
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("mouse_middle") {
+        #[cfg(windows)]
+        return crate::win32::input::send_mouse_click(
+            crate::win32::input::MouseBtn::Middle,
+            fixed_x,
+            fixed_y,
+        );
+        #[cfg(not(windows))]
+        return true;
+    }
+    if let Some(key_name) = trimmed.strip_prefix("key:").or_else(|| trimmed.strip_prefix("KEY:")) {
+        if let Some(vk) = parse_vk_code(key_name) {
+            #[cfg(windows)]
+            return crate::win32::input::send_key_tap(vk, 30);
+            #[cfg(not(windows))]
+            {
+                let _ = vk;
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some(btn) = trimmed
+        .strip_prefix("gamepad:")
+        .or_else(|| trimmed.strip_prefix("GAMEPAD:"))
+    {
+        return crate::gamepad::tap_button(btn, 35);
+    }
+    false
+}

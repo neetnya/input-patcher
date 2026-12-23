@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.res
+
+# Local portable runtime config & temp files
+config.toml
+*.toml.tmp
+*.log
+
+# IDE / Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
