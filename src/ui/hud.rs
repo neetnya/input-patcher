@@ -3,28 +3,29 @@ use crate::config::{
     ScrollDirection, TriggerMode, DEFAULT_AMPLITUDE, DEFAULT_SPEED, MAX_AMPLITUDE, MAX_SPEED,
     MIN_AMPLITUDE, MIN_SPEED,
 };
-use crate::engine::{EngineCommand, UiStatus};
+use crate::engine::{register_ui_wakeup, EngineCommand, UiStatus};
 use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::studio::{
     create_profile_of_mode, poll_studio_captures, show_studio, CaptureTarget, StudioDrafts,
-    StudioResult, StudioTab,
+    StudioEnv, StudioResult, StudioTab,
 };
 use crate::ui::theme::*;
 use crate::ui::widgets::{
     capture_button, empty_hint, friendly_action_label, hero_toggle_button, icon_button,
     keycap_badge, paint_status_dot, precision_slider_u32, quick_chip, section_card, segmented_bar,
-    status_pill, subtle_action_button, LiveTone,
+    status_pill, subtle_action_button, LiveTone, PrecisionSliderSpec,
 };
 use crate::win32::hooks::{
-    is_hooks_armed, set_double_esc_panic, set_hooks_armed, set_hooks_suspended,
+    is_hooks_armed, register_foreground_listener, set_double_esc_panic, set_hooks_armed,
+    set_hooks_suspended,
 };
 use crate::win32::window::{
-    get_cursor_screen_pos, get_foreground_process_name, get_window_screen_pos,
-    install_hud_subclass, is_left_mouse_down, minimize_window, relaunch_as_admin,
-    reposition_for_new_size, reregister_hud_hotkey, set_allow_activate, set_always_on_top,
-    set_window_screen_pos, unregister_hud_hotkey,
+    clamp_window_to_monitor, get_cursor_screen_pos, get_foreground_process_name,
+    get_window_screen_pos, install_hud_subclass, is_left_mouse_down, is_window_minimized,
+    minimize_window, relaunch_as_admin, reposition_for_new_size, reregister_hud_hotkey,
+    set_allow_activate, set_always_on_top, set_window_screen_pos, unregister_hud_hotkey,
 };
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2,
 };
@@ -149,15 +150,24 @@ pub fn run_hud(
                 engine_tx.clone(),
             );
             set_always_on_top(hwnd_raw, cfg.general.always_on_top);
+            clamp_window_to_monitor(hwnd_raw);
             if hwnd_raw != 0 {
                 let _ = engine_tx.send(EngineCommand::SetHudHwnd(hwnd_raw));
             }
+
+            let repaint_ctx = cc.egui_ctx.clone();
+            register_ui_wakeup(move || repaint_ctx.request_repaint());
+
+            let (fg_tx, fg_rx) = unbounded();
+            let fg_repaint_ctx = cc.egui_ctx.clone();
+            register_foreground_listener(fg_tx, move || fg_repaint_ctx.request_repaint());
 
             Ok(Box::new(HudApp::new(
                 cfg,
                 shared_profile,
                 engine_tx,
                 ui_rx,
+                fg_rx,
                 hwnd_raw,
                 hotkey_registered,
             )))
@@ -170,10 +180,10 @@ struct HudApp {
     active_idx: usize,
     self_process: String,
     last_external_process: String,
-    last_poll: Instant,
     shared_profile: Arc<RwLock<Option<ProfileConfig>>>,
     engine_tx: Sender<EngineCommand>,
     ui_rx: Receiver<UiStatus>,
+    fg_rx: Receiver<String>,
     status: UiStatus,
     hwnd_raw: isize,
     hotkey_registered: bool,
@@ -193,6 +203,7 @@ impl HudApp {
         shared_profile: Arc<RwLock<Option<ProfileConfig>>>,
         engine_tx: Sender<EngineCommand>,
         ui_rx: Receiver<UiStatus>,
+        fg_rx: Receiver<String>,
         hwnd_raw: isize,
         hotkey_registered: bool,
     ) -> Self {
@@ -205,17 +216,20 @@ impl HudApp {
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "input-patcher.exe".to_string());
+        let initial_external = get_foreground_process_name()
+            .filter(|p| !p.eq_ignore_ascii_case(&self_process))
+            .unwrap_or_default();
         let initial_h = compact_height_for_profile(cfg.profiles.first());
 
         Self {
             cfg,
             active_idx: 0,
             self_process,
-            last_external_process: String::new(),
-            last_poll: Instant::now(),
+            last_external_process: initial_external,
             shared_profile,
             engine_tx,
             ui_rx,
+            fg_rx,
             status: UiStatus::default(),
             hwnd_raw,
             hotkey_registered,
@@ -430,37 +444,41 @@ impl HudApp {
         self.set_view_mode(ctx, ViewMode::Studio);
     }
 
-    fn poll_background(&mut self) {
+    fn poll_background(&mut self, ctx: &egui::Context) {
         self.hooks_armed = is_hooks_armed();
         self.flush_dirty_config(false);
+        if let Some(since) = self.config_dirty_since {
+            let remain = Duration::from_millis(285).saturating_sub(since.elapsed());
+            ctx.request_repaint_after(remain.max(Duration::from_millis(16)));
+        }
         while let Ok(next_status) = self.ui_rx.try_recv() {
             self.status = next_status;
         }
-        if self.last_poll.elapsed() >= Duration::from_millis(180) {
-            self.last_poll = Instant::now();
-            if let Some(proc_name) = get_foreground_process_name() {
-                if proc_name.eq_ignore_ascii_case(&self.self_process) {
-                    return;
+        while let Ok(proc_name) = self.fg_rx.try_recv() {
+            if proc_name.eq_ignore_ascii_case(&self.self_process) {
+                continue;
+            }
+            if !proc_name.eq_ignore_ascii_case(&self.last_external_process) {
+                self.last_external_process = proc_name.clone();
+                if self.cfg.general.release_on_window_change {
+                    let _ = self.engine_tx.send(EngineCommand::ReleaseAllHolds);
                 }
-                if !proc_name.eq_ignore_ascii_case(&self.last_external_process) {
-                    self.last_external_process = proc_name.clone();
-                    if self.cfg.general.release_on_window_change {
-                        let _ = self.engine_tx.send(EngineCommand::ReleaseAllHolds);
-                    }
-                    if let Some(idx) = self
-                        .cfg
-                        .profiles
-                        .iter()
-                        .position(|p| p.matches_process(&proc_name))
-                    {
-                        self.select_profile(idx, false);
-                    }
+                if let Some(idx) = self
+                    .cfg
+                    .profiles
+                    .iter()
+                    .position(|p| p.matches_process(&proc_name))
+                {
+                    self.select_profile(idx, false);
                 }
             }
         }
     }
 
     fn save_window_pos(&mut self, ctx: &egui::Context) {
+        if is_window_minimized(self.hwnd_raw) {
+            return;
+        }
         if let Some((wx, wy)) = get_window_screen_pos(self.hwnd_raw) {
             let ppp = ctx.pixels_per_point().max(1.0);
             self.cfg.general.hud_x = Some((wx as f32 / ppp).round() as i32);
@@ -533,7 +551,7 @@ impl HudApp {
             let next = !self.hooks_armed;
             self.set_armed(next);
             if self.status.running {
-                let _ = self.engine_tx.send(EngineCommand::ToggleRunning);
+                let _ = self.engine_tx.send(EngineCommand::StopAll { reason: None });
             }
         } else {
             let _ = self.engine_tx.send(EngineCommand::ToggleRunning);
@@ -871,9 +889,11 @@ impl HudApp {
             &mut self.cfg,
             &mut self.active_idx,
             &mut self.drafts,
-            &self.last_external_process,
-            self.hotkey_registered,
-            self.hwnd_raw,
+            StudioEnv {
+                last_external_process: &self.last_external_process,
+                hotkey_registered: self.hotkey_registered,
+                hud_hwnd: self.hwnd_raw,
+            },
         );
         if studio_res.profile_changed {
             self.sync_profile(true);
@@ -1439,16 +1459,18 @@ impl HudApp {
                     let speed_badge = format!("{}档 · {}ms", p.scroll.speed, ms);
                     if precision_slider_u32(
                         ui,
-                        "scroll_speed",
-                        "滚动速度",
-                        &speed_badge,
                         &mut p.scroll.speed,
-                        MIN_SPEED,
-                        MAX_SPEED,
-                        DEFAULT_SPEED,
-                        1,
-                        false,
-                        ACCENT,
+                        PrecisionSliderSpec {
+                            id_salt: "scroll_speed",
+                            label: "滚动速度",
+                            badge_text: &speed_badge,
+                            min: MIN_SPEED,
+                            max: MAX_SPEED,
+                            default_val: DEFAULT_SPEED,
+                            wheel_step: 1,
+                            logarithmic: false,
+                            accent: ACCENT,
+                        },
                     ) {
                         changed = true;
                     }
@@ -1458,16 +1480,18 @@ impl HudApp {
                     let amp_badge = format!("{} 刻度", p.scroll.amplitude);
                     if precision_slider_u32(
                         ui,
-                        "scroll_amp",
-                        "单次幅度",
-                        &amp_badge,
                         &mut p.scroll.amplitude,
-                        MIN_AMPLITUDE,
-                        MAX_AMPLITUDE,
-                        DEFAULT_AMPLITUDE,
-                        1,
-                        false,
-                        ACCENT,
+                        PrecisionSliderSpec {
+                            id_salt: "scroll_amp",
+                            label: "单次幅度",
+                            badge_text: &amp_badge,
+                            min: MIN_AMPLITUDE,
+                            max: MAX_AMPLITUDE,
+                            default_val: DEFAULT_AMPLITUDE,
+                            wheel_step: 1,
+                            logarithmic: false,
+                            accent: ACCENT,
+                        },
                     ) {
                         changed = true;
                     }
@@ -1495,10 +1519,11 @@ impl HudApp {
                             let cap_active =
                                 self.drafts.capturing == Some(CaptureTarget::RepeatTarget);
                             if capture_button(ui, cap_active, "录键")
-                                .on_hover_text("支持直接录制键盘键或鼠标左/右/中/侧键，按 Esc 取消")
+                                .on_hover_text("按下键盘键或在窗外点击鼠标左/右/中/侧键，按 Esc 或再点取消")
                                 .clicked()
                             {
-                                self.drafts.toggle_capture(ctx, CaptureTarget::RepeatTarget);
+                                self.drafts
+                                    .toggle_capture(ctx, CaptureTarget::RepeatTarget, self.hwnd_raw);
                             }
                             let (target_txt, target_col) = if p.repeat.target.trim().is_empty() {
                                 ("未设置".to_string(), TEXT_HINT)
@@ -1521,16 +1546,18 @@ impl HudApp {
                     let step = if p.repeat.interval_ms >= 250 { 25 } else { 10 };
                     if precision_slider_u32(
                         ui,
-                        "repeat_interval",
-                        "连发间隔",
-                        &interval_badge,
                         &mut p.repeat.interval_ms,
-                        20,
-                        2000,
-                        200,
-                        step,
-                        true,
-                        ACCENT,
+                        PrecisionSliderSpec {
+                            id_salt: "repeat_interval",
+                            label: "连发间隔",
+                            badge_text: &interval_badge,
+                            min: 20,
+                            max: 2000,
+                            default_val: 200,
+                            wheel_step: step,
+                            logarithmic: true,
+                            accent: ACCENT,
+                        },
                     ) {
                         changed = true;
                     }
@@ -1560,10 +1587,10 @@ impl HudApp {
                         if quick_chip(ui, &jitter_txt, false).clicked() {
                             jump_to_tab = Some(StudioTab::ModeConfig);
                         }
-                        if p.repeat.fixed_x.is_some() {
-                            if quick_chip(ui, "已设固定坐标", true).clicked() {
-                                jump_to_tab = Some(StudioTab::ModeConfig);
-                            }
+                        if p.repeat.fixed_x.is_some()
+                            && quick_chip(ui, "已设固定坐标", true).clicked()
+                        {
+                            jump_to_tab = Some(StudioTab::ModeConfig);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if quick_chip(ui, "高级参数", false).clicked() {
@@ -1795,15 +1822,17 @@ impl eframe::App for HudApp {
         self.drafts.cancel_pending_captures();
         unregister_hud_hotkey(self.hwnd_raw);
         let _ = self.engine_tx.send(EngineCommand::Shutdown);
-        self.flush_dirty_config(true);
+        self.config_dirty_since = None;
         let _ = save_config(&self.cfg);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_window_pos(ctx);
+        }
         self.step_manual_drag(ctx);
-        self.poll_background();
+        self.poll_background(ctx);
         self.sync_viewport_and_position(ctx);
-        ctx.request_repaint_after(Duration::from_millis(120));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none())

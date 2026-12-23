@@ -212,6 +212,19 @@ pub fn hero_toggle_button(
     }
 }
 
+/// 高质感精度滑块参数配置
+pub struct PrecisionSliderSpec<'a> {
+    pub id_salt: &'a str,
+    pub label: &'a str,
+    pub badge_text: &'a str,
+    pub min: u32,
+    pub max: u32,
+    pub default_val: u32,
+    pub wheel_step: i32,
+    pub logarithmic: bool,
+    pub accent: Color32,
+}
+
 /// 自定义高质感精度滑块：
 /// - 按下即刻定位、拖拽丝滑高帧率跟随
 /// - 右侧内置 `-` / `+` 微调步进按钮 + 等宽数值胶囊
@@ -219,17 +232,20 @@ pub fn hero_toggle_button(
 /// - 双击轨道恢复默认值
 pub fn precision_slider_u32(
     ui: &mut Ui,
-    id_salt: &str,
-    label: &str,
-    badge_text: &str,
     value: &mut u32,
-    min: u32,
-    max: u32,
-    default_val: u32,
-    wheel_step: i32,
-    logarithmic: bool,
-    accent: Color32,
+    spec: PrecisionSliderSpec<'_>,
 ) -> bool {
+    let PrecisionSliderSpec {
+        id_salt,
+        label,
+        badge_text,
+        min,
+        max,
+        default_val,
+        wheel_step,
+        logarithmic,
+        accent,
+    } = spec;
     let mut changed = false;
     let step_abs = wheel_step.unsigned_abs().max(1);
 
@@ -305,8 +321,11 @@ pub fn precision_slider_u32(
     });
 
     let desired = Vec2::new(ui.available_width(), 24.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
-    let _id = ui.make_persistent_id(id_salt);
+    let (rect, resp) = ui
+        .push_id(id_salt, |ui| {
+            ui.allocate_exact_size(desired, Sense::click_and_drag())
+        })
+        .inner;
 
     if resp.hovered() || resp.is_pointer_button_down_on() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -457,7 +476,7 @@ pub fn segmented_bar<T: Copy + PartialEq>(
             Pos2::new(left, inner.top()),
             Pos2::new(left + seg_w, inner.bottom()),
         );
-        let seg_id = ui.make_persistent_id(("seg", idx, *label, outer.min.y as i32));
+        let seg_id = ui.id().with(("seg", idx, *label));
         let resp = ui.interact(seg_rect, seg_id, Sense::click());
         let selected = *current == *val;
 

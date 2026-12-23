@@ -4,6 +4,7 @@ use crate::ui::theme::*;
 use crate::ui::widgets::{
     capture_button, capture_button_labeled, empty_hint, friendly_action_label, icon_button,
     precision_slider_u32, section_card, segmented_bar, subtle_action_button, toggle_switch,
+    PrecisionSliderSpec,
 };
 use crate::win32::hooks::{InputRecorder, RecordedInput};
 use crate::win32::window::{get_cursor_screen_pos, is_elevated};
@@ -84,7 +85,7 @@ impl StudioDrafts {
         self.coord_pick_deadline = None;
     }
 
-    pub fn toggle_capture(&mut self, ctx: &egui::Context, target: CaptureTarget) {
+    pub fn toggle_capture(&mut self, ctx: &egui::Context, target: CaptureTarget, hud_hwnd: isize) {
         ctx.memory_mut(|m| {
             if let Some(f) = m.focused() {
                 m.surrender_focus(f);
@@ -96,7 +97,12 @@ impl StudioDrafts {
             self.macro_recording = false;
             self.last_macro_rec_ts = None;
             self.capturing = Some(target);
-            self.recorder = Some(InputRecorder::start(target.allows_mouse_click(), 0));
+            let ignore_hwnd = if target.allows_mouse_click() {
+                hud_hwnd
+            } else {
+                0
+            };
+            self.recorder = Some(InputRecorder::start(target.allows_mouse_click(), ignore_hwnd));
         }
     }
 
@@ -180,11 +186,10 @@ pub fn poll_studio_captures(
             .unwrap_or_default();
 
         if let Some(target) = drafts.capturing {
-            for ev in events {
+            if let Some(ev) = events.into_iter().next() {
                 match ev {
                     RecordedInput::Cancelled => {
                         drafts.cancel_pending_captures();
-                        break;
                     }
                     RecordedInput::Mouse { action, .. } => {
                         drafts.cancel_pending_captures();
@@ -203,7 +208,6 @@ pub fn poll_studio_captures(
                             }
                             _ => {}
                         }
-                        break;
                     }
                     RecordedInput::Key { name, .. } => {
                         drafts.cancel_pending_captures();
@@ -246,7 +250,6 @@ pub fn poll_studio_captures(
                                 res.general_changed = true;
                             }
                         }
-                        break;
                     }
                 }
             }
@@ -313,15 +316,19 @@ pub fn poll_studio_captures(
     }
 }
 
+pub struct StudioEnv<'a> {
+    pub last_external_process: &'a str,
+    pub hotkey_registered: bool,
+    pub hud_hwnd: isize,
+}
+
 pub fn show_studio(
     ctx: &egui::Context,
     ui: &mut Ui,
     cfg: &mut AppConfig,
     active_idx: &mut usize,
     drafts: &mut StudioDrafts,
-    last_external_process: &str,
-    hotkey_registered: bool,
-    hud_hwnd: isize,
+    env: StudioEnv<'_>,
 ) -> StudioResult {
     let mut res = StudioResult::default();
     poll_studio_captures(ctx, cfg, *active_idx, drafts, &mut res);
@@ -392,17 +399,24 @@ pub fn show_studio(
             ui.add_space(1.0);
             match drafts.tab {
                 StudioTab::Profile => {
-                    render_profile_tab(ui, cfg, active_idx, drafts, last_external_process, &mut res);
+                    render_profile_tab(
+                        ui,
+                        cfg,
+                        active_idx,
+                        drafts,
+                        env.last_external_process,
+                        &mut res,
+                    );
                 }
                 StudioTab::ModeConfig => match active_mode {
                     Some(ProfileMode::Repeat) => {
-                        render_repeat_tab(ui, cfg, *active_idx, drafts, &mut res);
+                        render_repeat_tab(ui, cfg, *active_idx, drafts, env.hud_hwnd, &mut res);
                     }
                     Some(ProfileMode::Macro) => {
-                        render_macro_tab(ui, cfg, *active_idx, drafts, hud_hwnd, &mut res);
+                        render_macro_tab(ui, cfg, *active_idx, drafts, env.hud_hwnd, &mut res);
                     }
                     Some(ProfileMode::KeyPatch) => {
-                        render_remap_hold_tab(ui, cfg, *active_idx, drafts, &mut res);
+                        render_remap_hold_tab(ui, cfg, *active_idx, drafts, env.hud_hwnd, &mut res);
                     }
                     _ => {
                         render_profile_tab(
@@ -410,13 +424,20 @@ pub fn show_studio(
                             cfg,
                             active_idx,
                             drafts,
-                            last_external_process,
+                            env.last_external_process,
                             &mut res,
                         );
                     }
                 },
                 StudioTab::General => {
-                    render_general_tab(ui, cfg, drafts, hotkey_registered, &mut res);
+                    render_general_tab(
+                        ui,
+                        cfg,
+                        drafts,
+                        env.hotkey_registered,
+                        env.hud_hwnd,
+                        &mut res,
+                    );
                 }
             }
             ui.add_space(2.0);
@@ -547,6 +568,7 @@ fn render_repeat_tab(
     cfg: &mut AppConfig,
     active_idx: usize,
     drafts: &mut StudioDrafts,
+    hud_hwnd: isize,
     res: &mut StudioResult,
 ) {
     let Some(p) = cfg.profiles.get_mut(active_idx) else {
@@ -566,10 +588,10 @@ fn render_repeat_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let cap_active = drafts.capturing == Some(CaptureTarget::RepeatTarget);
                 if capture_button(ui, cap_active, "录制按键")
-                    .on_hover_text("支持直接按下键盘键或鼠标左/右/中/侧键，按 Esc 取消")
+                    .on_hover_text("按下键盘键或在窗外点击鼠标左/右/中/侧键，按 Esc 或再点取消")
                     .clicked()
                 {
-                    drafts.toggle_capture(ui.ctx(), CaptureTarget::RepeatTarget);
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::RepeatTarget, hud_hwnd);
                 }
                 let edit_w = (ui.available_width() - 16.0).max(80.0);
                 if styled_text_edit(ui, &mut p.repeat.target, edit_w, "点击右侧录制按键").changed()
@@ -588,7 +610,7 @@ fn render_repeat_tab(
                     .on_hover_text("按下键盘键或鼠标侧键设为 Hold 模式触发键，按 Esc 取消")
                     .clicked()
                 {
-                    drafts.toggle_capture(ui.ctx(), CaptureTarget::HoldTrigger);
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::HoldTrigger, hud_hwnd);
                 }
                 let edit_w = (ui.available_width() - 16.0).max(80.0);
                 if styled_text_edit(ui, &mut trig_str, edit_w, "按住模式触发键（可选）").changed()
@@ -605,18 +627,21 @@ fn render_repeat_tab(
 
         ui.add_space(8.0);
         let mut jitter_u32 = p.repeat.jitter_percent as u32;
+        let jitter_badge = format!("±{}%", jitter_u32);
         if precision_slider_u32(
             ui,
-            "studio_jitter",
-            "随机时间抖动",
-            &format!("±{}%", jitter_u32),
             &mut jitter_u32,
-            0,
-            30,
-            10,
-            1,
-            false,
-            ACCENT,
+            PrecisionSliderSpec {
+                id_salt: "studio_jitter",
+                label: "随机时间抖动",
+                badge_text: &jitter_badge,
+                min: 0,
+                max: 30,
+                default_val: 10,
+                wheel_step: 1,
+                logarithmic: false,
+                accent: ACCENT,
+            },
         ) {
             p.repeat.jitter_percent = jitter_u32 as u8;
             res.profile_changed = true;
@@ -751,8 +776,8 @@ fn render_macro_tab(
             let mut move_up = None;
             let mut move_down = None;
 
-            for i in 0..len {
-                let action_text = friendly_action_label(&p.macro_steps[i].action);
+            for (i, step) in p.macro_steps.iter_mut().enumerate() {
+                let action_text = friendly_action_label(&step.action);
                 egui::Frame::none()
                     .fill(BG_WELL)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -797,7 +822,7 @@ fn render_macro_tab(
                                 }
                                 if ui
                                     .add(
-                                        egui::DragValue::new(&mut p.macro_steps[i].delay_ms)
+                                        egui::DragValue::new(&mut step.delay_ms)
                                             .range(20..=5000)
                                             .suffix(" ms"),
                                     )
@@ -832,10 +857,10 @@ fn render_macro_tab(
                 friendly_action_label(&drafts.new_macro_action)
             };
             if capture_button(ui, cap_active, &act_label)
-                .on_hover_text("录制单个键盘键或鼠标左/右/中键")
+                .on_hover_text("按下键盘键或在窗外点击鼠标左/右/中键，按 Esc 或再点取消")
                 .clicked()
             {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewMacroAction);
+                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewMacroAction, hud_hwnd);
             }
             ui.add(
                 egui::DragValue::new(&mut drafts.new_macro_delay)
@@ -864,6 +889,7 @@ fn render_remap_hold_tab(
     cfg: &mut AppConfig,
     active_idx: usize,
     drafts: &mut StudioDrafts,
+    hud_hwnd: isize,
     res: &mut StudioResult,
 ) {
     let Some(p) = cfg.profiles.get_mut(active_idx) else {
@@ -945,14 +971,14 @@ fn render_remap_hold_tab(
                 .on_hover_text("点击后按下键盘键或鼠标侧键")
                 .clicked()
             {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapFrom);
+                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapFrom, hud_hwnd);
             }
             ui.label(egui::RichText::new("→").color(TEXT_MUTED));
             if capture_button(ui, cap_to, &to_lbl)
-                .on_hover_text("点击后按下目标键盘键或鼠标左/右/中键")
+                .on_hover_text("按下目标键盘键或在窗外点击鼠标左/右/中键，按 Esc 或再点取消")
                 .clicked()
             {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapTo);
+                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapTo, hud_hwnd);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if subtle_action_button(ui, Icon::Plus, "添加", false).clicked()
@@ -1068,14 +1094,14 @@ fn render_remap_hold_tab(
                 .on_hover_text("录完开关键会自动同步为目标键；如需用不同键，再点右侧修改目标键")
                 .clicked()
             {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTrigger);
+                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTrigger, hud_hwnd);
             }
             ui.label(egui::RichText::new("长按").size(11.5).color(TEXT_MUTED));
             if capture_button(ui, cap_tgt, &tgt_lbl)
                 .on_hover_text("系统帮你持续按住不放的目标键")
                 .clicked()
             {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTarget);
+                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTarget, hud_hwnd);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if subtle_action_button(ui, Icon::Plus, "添加", false).clicked()
@@ -1094,11 +1120,14 @@ fn render_remap_hold_tab(
     });
 }
 
+type BoolSettingRow = (&'static str, &'static str, fn(&mut AppConfig) -> &mut bool);
+
 fn render_general_tab(
     ui: &mut Ui,
     cfg: &mut AppConfig,
     drafts: &mut StudioDrafts,
     hotkey_registered: bool,
+    hud_hwnd: isize,
     res: &mut StudioResult,
 ) {
     section_card(ui, |ui| {
@@ -1110,7 +1139,7 @@ fn render_general_tab(
         );
         ui.add_space(6.0);
 
-        let rows: [(&str, &str, fn(&mut AppConfig) -> &mut bool); 4] = [
+        let rows: [BoolSettingRow; 4] = [
             (
                 "窗口置顶（不抢焦点）",
                 "开启后悬浮在最前且点击不抢焦点；关闭为普通窗口",
@@ -1203,7 +1232,7 @@ fn render_general_tab(
                     .on_hover_text("按下单个按键替换 Ctrl+Shift+<Key>")
                     .clicked()
                 {
-                    drafts.toggle_capture(ui.ctx(), CaptureTarget::GlobalHotkey);
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::GlobalHotkey, hud_hwnd);
                 }
             });
         });
