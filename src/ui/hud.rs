@@ -1,7 +1,8 @@
 use crate::config::{
     compute_scroll_interval_ms, parse_vk_code, save_config, AppConfig, ProfileConfig, ProfileMode,
-    ScrollDirection, TriggerMode, DEFAULT_AMPLITUDE, DEFAULT_SPEED, MAX_AMPLITUDE, MAX_SPEED,
-    MIN_AMPLITUDE, MIN_SPEED,
+    ScrollDirection, TriggerMode, DEFAULT_AMPLITUDE, DEFAULT_REPEAT_INTERVAL_MS, DEFAULT_SPEED,
+    MAX_AMPLITUDE, MAX_REPEAT_SLIDER_MS, MAX_SPEED, MIN_AMPLITUDE, MIN_REPEAT_INTERVAL_MS,
+    MIN_SPEED,
 };
 use crate::engine::{register_ui_wakeup, EngineCommand, UiStatus};
 use crate::ui::icons::{paint_icon, Icon};
@@ -57,6 +58,37 @@ enum ViewMode {
     Mini,
     Compact,
     Studio,
+}
+
+fn repeat_interval_step(ms: u32) -> i32 {
+    match ms {
+        0..=249 => 10,
+        250..=999 => 50,
+        1000..=4999 => 100,
+        5000..=19_999 => 500,
+        _ => 1000,
+    }
+}
+
+fn format_repeat_interval_badge(ms: u32) -> String {
+    if ms < 1000 {
+        let hz = 1000.0 / (ms.max(1) as f32);
+        format!("{}ms · {:.1}/s", ms, hz)
+    } else if ms < 60_000 {
+        if ms.is_multiple_of(1000) {
+            format!("{}s · {}ms", ms / 1000, ms)
+        } else {
+            format!("{:.2}s · {}ms", ms as f32 / 1000.0, ms)
+        }
+    } else {
+        let mins = ms / 60_000;
+        let rem_ms = ms % 60_000;
+        if rem_ms == 0 {
+            format!("{}m", mins)
+        } else {
+            format!("{}m {:.1}s", mins, rem_ms as f32 / 1000.0)
+        }
+    }
 }
 
 fn mode_short_label(mode: ProfileMode) -> &'static str {
@@ -650,9 +682,12 @@ impl HudApp {
                                     }
                                 }
                                 ProfileMode::Repeat => {
-                                    let step = if p.repeat.interval_ms >= 200 { 25 } else { 10 };
-                                    let next = (p.repeat.interval_ms as i32 - dir * step)
-                                        .clamp(20, 2000) as u32;
+                                    let step = repeat_interval_step(p.repeat.interval_ms);
+                                    let next = (p.repeat.interval_ms as i64 - (dir * step) as i64)
+                                        .clamp(
+                                            MIN_REPEAT_INTERVAL_MS as i64,
+                                            MAX_REPEAT_SLIDER_MS as i64,
+                                        ) as u32;
                                     if p.repeat.interval_ms != next {
                                         p.repeat.interval_ms = next;
                                         changed = true;
@@ -698,8 +733,16 @@ impl HudApp {
                 format!("滚轮 {}档 · {}ms", p.scroll.speed, ms)
             }
             ProfileMode::Repeat => {
-                let hz = 1000.0 / (p.repeat.interval_ms.max(1) as f32);
-                format!("连发 {:.1}/s · {}", hz, friendly_action_label(&p.repeat.target))
+                let ms = p.repeat.interval_ms.max(1);
+                let tgt = friendly_action_label(&p.repeat.target);
+                if ms < 1000 {
+                    let hz = 1000.0 / (ms as f32);
+                    format!("连发 {:.1}/s · {}", hz, tgt)
+                } else if ms.is_multiple_of(1000) {
+                    format!("每 {}s · {}", ms / 1000, tgt)
+                } else {
+                    format!("每 {:.1}s · {}", ms as f32 / 1000.0, tgt)
+                }
             }
             ProfileMode::Macro => format!("动作串 · {} 步", p.macro_steps.len()),
             ProfileMode::KeyPatch => {
@@ -1541,9 +1584,8 @@ impl HudApp {
 
                     ui.add_space(6.0);
 
-                    let hz = 1000.0 / (p.repeat.interval_ms.max(1) as f32);
-                    let interval_badge = format!("{}ms · {:.1}/s", p.repeat.interval_ms, hz);
-                    let step = if p.repeat.interval_ms >= 250 { 25 } else { 10 };
+                    let interval_badge = format_repeat_interval_badge(p.repeat.interval_ms);
+                    let step = repeat_interval_step(p.repeat.interval_ms);
                     if precision_slider_u32(
                         ui,
                         &mut p.repeat.interval_ms,
@@ -1551,9 +1593,9 @@ impl HudApp {
                             id_salt: "repeat_interval",
                             label: "连发间隔",
                             badge_text: &interval_badge,
-                            min: 20,
-                            max: 2000,
-                            default_val: 200,
+                            min: MIN_REPEAT_INTERVAL_MS,
+                            max: MAX_REPEAT_SLIDER_MS,
+                            default_val: DEFAULT_REPEAT_INTERVAL_MS,
                             wheel_step: step,
                             logarithmic: true,
                             accent: ACCENT,

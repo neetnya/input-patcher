@@ -10,6 +10,11 @@ pub const MIN_AMPLITUDE: u32 = 1;
 pub const MAX_AMPLITUDE: u32 = 20;
 pub const DEFAULT_AMPLITUDE: u32 = 5;
 
+pub const MIN_REPEAT_INTERVAL_MS: u32 = 20;
+pub const MAX_REPEAT_SLIDER_MS: u32 = 60_000;
+pub const MAX_REPEAT_INTERVAL_MS: u32 = 3_600_000;
+pub const DEFAULT_REPEAT_INTERVAL_MS: u32 = 200;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {

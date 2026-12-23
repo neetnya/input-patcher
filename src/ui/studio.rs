@@ -1,4 +1,7 @@
-use crate::config::{AppConfig, MacroStep, ProfileConfig, ProfileMode, RemapRule, ToggleHoldRule};
+use crate::config::{
+    AppConfig, MacroStep, ProfileConfig, ProfileMode, RemapRule, ToggleHoldRule,
+    MAX_REPEAT_INTERVAL_MS, MIN_REPEAT_INTERVAL_MS,
+};
 use crate::ui::icons::Icon;
 use crate::ui::theme::*;
 use crate::ui::widgets::{
@@ -648,6 +651,29 @@ fn render_repeat_tab(
         }
 
         ui.add_space(8.0);
+        form_row(ui, "精确间隔", |ui| {
+            if ui
+                .add(
+                    egui::DragValue::new(&mut p.repeat.interval_ms)
+                        .range(MIN_REPEAT_INTERVAL_MS..=MAX_REPEAT_INTERVAL_MS)
+                        .speed(10.0)
+                        .suffix(" ms"),
+                )
+                .on_hover_text("支持 20ms ~ 3600000ms（1 小时），拖动或双击直接输入数值")
+                .changed()
+            {
+                res.profile_changed = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new("最高 1 小时")
+                        .size(10.5)
+                        .color(TEXT_HINT),
+                );
+            });
+        });
+
+        ui.add_space(4.0);
         form_row(ui, "计次上限", |ui| {
             let mut max_c = p.repeat.max_count as u32;
             if ui
