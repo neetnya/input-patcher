@@ -41,7 +41,3 @@ cargo build --release --features gamepad
 ```
 
 编译产物位于 `target\release\input-patcher.exe`，配置示例可参考 [config.example.toml](config.example.toml)。
-
-## License
-
-MIT
