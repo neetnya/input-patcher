@@ -15,6 +15,140 @@ pub const MAX_REPEAT_SLIDER_MS: u32 = 60_000;
 pub const MAX_REPEAT_INTERVAL_MS: u32 = 3_600_000;
 pub const DEFAULT_REPEAT_INTERVAL_MS: u32 = 200;
 
+/// XInput 标准手柄按键集合（含 14 个数字键与 LT/RT 模拟扳机）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum GamepadButton {
+    A = 0,
+    B = 1,
+    X = 2,
+    Y = 3,
+    Lb = 4,
+    Rb = 5,
+    Lt = 6,
+    Rt = 7,
+    L3 = 8,
+    R3 = 9,
+    Start = 10,
+    Back = 11,
+    Up = 12,
+    Down = 13,
+    Left = 14,
+    Right = 15,
+}
+
+impl GamepadButton {
+    pub const ALL: [GamepadButton; 16] = [
+        Self::A,
+        Self::B,
+        Self::X,
+        Self::Y,
+        Self::Lb,
+        Self::Rb,
+        Self::Lt,
+        Self::Rt,
+        Self::L3,
+        Self::R3,
+        Self::Start,
+        Self::Back,
+        Self::Up,
+        Self::Down,
+        Self::Left,
+        Self::Right,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// 规范键名（写入 `gamepad:<Name>`）
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Lb => "LB",
+            Self::Rb => "RB",
+            Self::Lt => "LT",
+            Self::Rt => "RT",
+            Self::L3 => "L3",
+            Self::R3 => "R3",
+            Self::Start => "Start",
+            Self::Back => "Back",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
+    /// 统一配置格式：`gamepad:<Name>`（与键盘 A/B/X/Y/Up/Down 等严格区分，避免冲突）
+    pub fn to_action_string(self) -> String {
+        format!("gamepad:{}", self.as_name())
+    }
+
+    /// 对应的 XInput `wButtons` 位掩码；`LT` / `RT` 为模拟扳机轴，返回 `None`。
+    pub const fn xinput_bit(self) -> Option<u16> {
+        match self {
+            Self::Up => Some(0x0001),
+            Self::Down => Some(0x0002),
+            Self::Left => Some(0x0004),
+            Self::Right => Some(0x0008),
+            Self::Start => Some(0x0010),
+            Self::Back => Some(0x0020),
+            Self::L3 => Some(0x0040),
+            Self::R3 => Some(0x0080),
+            Self::Lb => Some(0x0100),
+            Self::Rb => Some(0x0200),
+            Self::A => Some(0x1000),
+            Self::B => Some(0x2000),
+            Self::X => Some(0x4000),
+            Self::Y => Some(0x8000),
+            Self::Lt | Self::Rt => None,
+        }
+    }
+}
+
+/// 解析纯手柄键名（如 `"A"` / `"LB"` / `"LT"` / `"L3"` / `"DPAD_UP"`）。
+pub fn parse_gamepad_button_name(name: &str) -> Option<GamepadButton> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "A" => Some(GamepadButton::A),
+        "B" => Some(GamepadButton::B),
+        "X" => Some(GamepadButton::X),
+        "Y" => Some(GamepadButton::Y),
+        "LB" | "L1" | "LSHOULDER" | "LEFT_SHOULDER" => Some(GamepadButton::Lb),
+        "RB" | "R1" | "RSHOULDER" | "RIGHT_SHOULDER" => Some(GamepadButton::Rb),
+        "LT" | "L2" | "LTRIGGER" | "LEFT_TRIGGER" => Some(GamepadButton::Lt),
+        "RT" | "R2" | "RTRIGGER" | "RIGHT_TRIGGER" => Some(GamepadButton::Rt),
+        "L3" | "LS" | "LTHUMB" | "LEFT_THUMB" => Some(GamepadButton::L3),
+        "R3" | "RS" | "RTHUMB" | "RIGHT_THUMB" => Some(GamepadButton::R3),
+        "START" | "MENU" | "OPTIONS" => Some(GamepadButton::Start),
+        "BACK" | "VIEW" | "SELECT" | "SHARE" => Some(GamepadButton::Back),
+        "UP" | "DPAD_UP" => Some(GamepadButton::Up),
+        "DOWN" | "DPAD_DOWN" => Some(GamepadButton::Down),
+        "LEFT" | "DPAD_LEFT" => Some(GamepadButton::Left),
+        "RIGHT" | "DPAD_RIGHT" => Some(GamepadButton::Right),
+        _ => None,
+    }
+}
+
+/// 解析带 `gamepad:` 前缀的动作/触发键字符串（如 `"gamepad:A"`、`"gamepad:RT"`）。
+pub fn parse_gamepad_action(action: &str) -> Option<GamepadButton> {
+    let trimmed = action.trim();
+    let rest = trimmed
+        .strip_prefix("gamepad:")
+        .or_else(|| trimmed.strip_prefix("GAMEPAD:"))
+        .or_else(|| {
+            if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("gamepad:") {
+                Some(&trimmed[8..])
+            } else {
+                None
+            }
+        })?;
+    parse_gamepad_button_name(rest)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -101,7 +235,7 @@ pub struct RepeatConfig {
     pub target: String,
     pub interval_ms: u32,
     pub trigger: TriggerMode,
-    /// trigger == Hold 时生效的按住触发键（如 "F" / "XButton1"）
+    /// trigger == Hold 时生效的按住触发键（如 "F" / "XButton1" / "gamepad:RB"）
     pub hold_trigger_key: Option<String>,
     /// 随机抖动百分比（0~30）
     pub jitter_percent: u8,
@@ -476,5 +610,18 @@ mod tests {
             let name = vk_to_key_name(vk).unwrap();
             assert_eq!(parse_vk_code(&name), Some(vk));
         }
+    }
+
+    #[test]
+    fn gamepad_button_roundtrips() {
+        for btn in GamepadButton::ALL {
+            let act = btn.to_action_string();
+            assert_eq!(parse_gamepad_action(&act), Some(btn));
+            assert_eq!(parse_gamepad_button_name(btn.as_name()), Some(btn));
+        }
+        assert_eq!(parse_gamepad_action("GAMEPAD:rt"), Some(GamepadButton::Rt));
+        assert_eq!(parse_gamepad_action("Gamepad:L2"), Some(GamepadButton::Lt));
+        assert_eq!(parse_gamepad_action("A"), None);
+        assert_eq!(parse_vk_code("gamepad:A"), None);
     }
 }

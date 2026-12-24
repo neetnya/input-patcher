@@ -566,7 +566,8 @@ impl HudApp {
                     .hold_trigger_key
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("触发键");
+                    .map(friendly_action_label)
+                    .unwrap_or_else(|| "触发键".to_string());
                 return (format!("按住 {} 触发", trig), LiveTone::Running, false);
             } else {
                 return ("按住触发已停用".to_string(), LiveTone::Idle, false);
@@ -1562,7 +1563,7 @@ impl HudApp {
                             let cap_active =
                                 self.drafts.capturing == Some(CaptureTarget::RepeatTarget);
                             if capture_button(ui, cap_active, "录键")
-                                .on_hover_text("按下键盘键或在窗外点击鼠标左/右/中/侧键，按 Esc 或再点取消")
+                                .on_hover_text("按下键盘键、XInput 手柄键（含 LT/RT）或在窗外点击鼠标，按 Esc 或再点取消")
                                 .clicked()
                             {
                                 self.drafts
@@ -1607,7 +1608,9 @@ impl HudApp {
                     ui.add_space(5.0);
 
                     let hold_label = match &p.repeat.hold_trigger_key {
-                        Some(k) if !k.is_empty() => format!("按住 {} 触发", k),
+                        Some(k) if !k.is_empty() => {
+                            format!("按住 {} 触发", friendly_action_label(k))
+                        }
                         _ => "按住触发".to_string(),
                     };
                     if segmented_bar(
@@ -1742,7 +1745,7 @@ impl HudApp {
                                     painter.text(
                                         Pos2::new(rect.left() + 40.0, rect.center().y),
                                         Align2::LEFT_CENTER,
-                                        format!("{} → {}", r.from, friendly_action_label(&r.to)),
+                                        format!("{} → {}", friendly_action_label(&r.from), friendly_action_label(&r.to)),
                                         FontId::proportional(11.5),
                                         TEXT_PRIMARY,
                                     );
@@ -1761,9 +1764,13 @@ impl HudApp {
                                         AMBER_BRIGHT,
                                     );
                                     let hold_desc = if h.trigger.eq_ignore_ascii_case(&h.target) {
-                                        format!("按 {} 切换长按", h.trigger)
+                                        format!("按 {} 切换长按", friendly_action_label(&h.trigger))
                                     } else {
-                                        format!("按 {} → 长按 {}", h.trigger, h.target)
+                                        format!(
+                                            "按 {} → 长按 {}",
+                                            friendly_action_label(&h.trigger),
+                                            friendly_action_label(&h.target)
+                                        )
                                     };
                                     painter.text(
                                         Pos2::new(rect.left() + 40.0, rect.center().y),

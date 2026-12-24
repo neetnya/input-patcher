@@ -71,7 +71,7 @@ processes = ["eldenring.exe", "MonsterHunterWorld.exe"]
 mode = "repeat"
 
 [profiles.repeat]
-# 按住 F 键时每秒连发 12 次 E（或开启 gamepad 特性后用 gamepad:A）
+# 按住 F（或手柄键如 gamepad:RB / gamepad:RT）时每秒连发 12 次 E（开启 gamepad 特性后目标也支持 gamepad:A / gamepad:LT 等）
 target = "key:E"
 interval_ms = 80
 trigger = "hold"

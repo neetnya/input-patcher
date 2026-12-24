@@ -1,6 +1,6 @@
 use crate::config::{
-    apply_jitter_ms, compute_scroll_interval_ms, parse_vk_code, GeneralConfig, ProfileConfig,
-    ProfileMode, ScrollDirection, TriggerMode,
+    apply_jitter_ms, compute_scroll_interval_ms, parse_gamepad_action, parse_vk_code,
+    GamepadButton, GeneralConfig, ProfileConfig, ProfileMode, ScrollDirection, TriggerMode,
 };
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashSet;
@@ -15,7 +15,7 @@ pub fn register_ui_wakeup(wakeup: impl Fn() + Send + Sync + 'static) {
     let _ = UI_WAKEUP.set(Box::new(wakeup));
 }
 
-/// 发送给引擎的控制命令（来自悬浮窗 UI 或低级钩子线程）。
+/// 发送给引擎的控制命令（来自悬浮窗 UI 或低级钩子/手柄监听线程）。
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
     /// 设置自身 HUD 句柄（用于悬停面板自停）
@@ -30,11 +30,13 @@ pub enum EngineCommand {
     UpdateGeneral(GeneralConfig),
     /// 按住连发（Hold-to-Turbo）状态变化
     SetHoldTurbo(bool),
-    /// 切换某个目标键的长按锁定（Toggle Hold）
+    /// 切换某个键盘目标键的长按锁定（Toggle Hold）
     ToggleKeyHold { vk: u16 },
+    /// 切换某个虚拟手柄目标键的长按锁定（Toggle Hold）
+    ToggleGamepadHold { button: GamepadButton },
     /// 释放所有长按锁定键（按 Esc/Tab 或切窗时调用）
     ReleaseAllHolds,
-    /// 立即执行一次单发动作（用于 Quick Remap，如 Enter -> 鼠标左键）
+    /// 立即执行一次单发动作（用于 Quick Remap，如 Enter -> 鼠标左键 / 手柄 RB -> 鼠标左键）
     FireOnce {
         action: String,
         fixed_x: Option<i32>,
@@ -78,6 +80,7 @@ struct EngineState {
     running: bool,
     hold_turbo_active: bool,
     held_vks: HashSet<u16>,
+    held_gamepad_buttons: HashSet<GamepadButton>,
     fail_streak: u32,
     hover_paused: bool,
     hi_res_timer: bool,
@@ -102,6 +105,7 @@ impl EngineState {
             running: false,
             hold_turbo_active: false,
             held_vks: HashSet::new(),
+            held_gamepad_buttons: HashSet::new(),
             fail_streak: 0,
             hover_paused: false,
             hi_res_timer: false,
@@ -125,7 +129,7 @@ impl EngineState {
         let _ = self.ui_tx.send(UiStatus {
             running: self.running,
             hold_turbo_active: self.hold_turbo_active,
-            held_key_count: self.held_vks.len(),
+            held_key_count: self.held_vks.len() + self.held_gamepad_buttons.len(),
             advisory,
             is_error,
             needs_elevation,
@@ -141,6 +145,15 @@ impl EngineState {
             self.last_advisory = next;
             self.emit_ui();
         }
+    }
+
+    fn report_gamepad_inject_error(&mut self) {
+        let msg = if !crate::gamepad::is_supported() {
+            "未启用虚拟手柄特性（需 --features gamepad 编译）"
+        } else {
+            "未检测到 ViGEmBus 驱动，无法注入手柄"
+        };
+        self.set_advisory(Some(msg.to_string()), true, false);
     }
 
     fn set_hi_res(&mut self, want: bool) {
@@ -159,12 +172,17 @@ impl EngineState {
     }
 
     fn release_all_holds(&mut self) {
-        if self.held_vks.is_empty() {
+        let had_any = !self.held_vks.is_empty() || !self.held_gamepad_buttons.is_empty();
+        if !had_any {
             return;
         }
         let vks: Vec<u16> = self.held_vks.drain().collect();
         for vk in vks {
             send_key_up(vk);
+        }
+        if !self.held_gamepad_buttons.is_empty() {
+            self.held_gamepad_buttons.clear();
+            crate::gamepad::release_all_buttons();
         }
         self.emit_ui();
     }
@@ -284,12 +302,21 @@ impl EngineState {
             EngineCommand::ToggleKeyHold { vk } => {
                 if self.held_vks.remove(&vk) {
                     send_key_up(vk);
-                } else {
-                    if send_key_down(vk) {
-                        self.held_vks.insert(vk);
-                    }
+                } else if send_key_down(vk) {
+                    self.held_vks.insert(vk);
                 }
                 self.emit_ui();
+            }
+            EngineCommand::ToggleGamepadHold { button } => {
+                if self.held_gamepad_buttons.remove(&button) {
+                    let _ = crate::gamepad::set_button_held(button, false);
+                    self.emit_ui();
+                } else if crate::gamepad::set_button_held(button, true) {
+                    self.held_gamepad_buttons.insert(button);
+                    self.emit_ui();
+                } else {
+                    self.report_gamepad_inject_error();
+                }
             }
             EngineCommand::ReleaseAllHolds => {
                 self.release_all_holds();
@@ -299,7 +326,10 @@ impl EngineState {
                 fixed_x,
                 fixed_y,
             } => {
-                let _ = execute_action(&action, fixed_x, fixed_y);
+                let ok = execute_action(&action, fixed_x, fixed_y);
+                if !ok && parse_gamepad_action(&action).is_some() {
+                    self.report_gamepad_inject_error();
+                }
             }
             EngineCommand::Shutdown => {
                 self.release_all_holds();
@@ -372,8 +402,8 @@ impl EngineState {
             };
 
             let step_start = Instant::now();
-            let (ok, interval_ms) = self.execute_profile_step(&profile);
-            self.report_send_result(ok);
+            let (ok, interval_ms, is_gamepad) = self.execute_profile_step(&profile);
+            self.report_send_result(ok, is_gamepad);
 
             if !self.is_loop_active() {
                 continue;
@@ -405,7 +435,7 @@ impl EngineState {
         false
     }
 
-    fn execute_profile_step(&mut self, profile: &ProfileConfig) -> (bool, u32) {
+    fn execute_profile_step(&mut self, profile: &ProfileConfig) -> (bool, u32, bool) {
         // Hold-to-Turbo 优先于当前显示模式，方便在任何时候按住连发
         if self.hold_turbo_active {
             let r = &profile.repeat;
@@ -413,17 +443,18 @@ impl EngineState {
                 #[cfg(windows)]
                 crate::win32::hooks::reset_hold_turbo_down();
                 self.stop_loop(Some("请先设置连发目标".to_string()));
-                return (true, 200);
+                return (true, 200, false);
             }
             if self.check_repeat_limits(r.max_count, r.max_duration_secs) {
-                return (true, 100);
+                return (true, 100, false);
             }
             let hold_ms = (r.interval_ms / 2).clamp(6, 28) as u64;
+            let is_gp = parse_gamepad_action(&r.target).is_some();
             let ok = execute_action_held(&r.target, r.fixed_x, r.fixed_y, hold_ms);
             self.exec_count += 1;
             self.jitter_seed = self.jitter_seed.wrapping_add(1);
             let wait = apply_jitter_ms(r.interval_ms, r.jitter_percent, self.jitter_seed);
-            return (ok, wait);
+            return (ok, wait, is_gp);
         }
 
         match profile.mode {
@@ -431,55 +462,59 @@ impl EngineState {
                 let s = &profile.scroll;
                 let ok = send_scroll(s.direction, s.amplitude);
                 let wait = compute_scroll_interval_ms(s.speed);
-                (ok, wait)
+                (ok, wait, false)
             }
             ProfileMode::Repeat => {
                 let r = &profile.repeat;
                 if r.target.trim().is_empty() {
                     self.stop_loop(Some("请先设置连发目标".to_string()));
-                    return (true, 200);
+                    return (true, 200, false);
                 }
                 if r.trigger == TriggerMode::Hold {
                     // Hold 模式下由按住触发键驱动，不应在后台空转
                     self.stop_loop(None);
-                    return (true, 100);
+                    return (true, 100, false);
                 }
                 if self.check_repeat_limits(r.max_count, r.max_duration_secs) {
-                    return (true, 100);
+                    return (true, 100, false);
                 }
                 let hold_ms = (r.interval_ms / 2).clamp(6, 28) as u64;
+                let is_gp = parse_gamepad_action(&r.target).is_some();
                 let ok = execute_action_held(&r.target, r.fixed_x, r.fixed_y, hold_ms);
                 self.exec_count += 1;
                 self.jitter_seed = self.jitter_seed.wrapping_add(1);
                 let wait = apply_jitter_ms(r.interval_ms, r.jitter_percent, self.jitter_seed);
-                (ok, wait)
+                (ok, wait, is_gp)
             }
             ProfileMode::Macro => {
                 if profile.macro_steps.is_empty() {
                     self.stop_loop(Some("未配置动作步骤".to_string()));
-                    return (true, 200);
+                    return (true, 200, false);
                 }
                 let idx = self.macro_index % profile.macro_steps.len();
                 let step = &profile.macro_steps[idx];
                 let hold_ms = (step.delay_ms / 2).clamp(8, 30) as u64;
+                let is_gp = parse_gamepad_action(&step.action).is_some();
                 let ok = execute_action_held(&step.action, step.fixed_x, step.fixed_y, hold_ms);
                 self.macro_index = (idx + 1) % profile.macro_steps.len();
                 self.jitter_seed = self.jitter_seed.wrapping_add(1);
                 let wait = apply_jitter_ms(step.delay_ms.max(20), 5, self.jitter_seed);
-                (ok, wait)
+                (ok, wait, is_gp)
             }
             ProfileMode::KeyPatch => {
-                // 键位补丁模式由低级钩子驱动，不运行定时循环
+                // 键位补丁模式由低级钩子/手柄监听驱动，不运行定时循环
                 self.stop_loop(None);
-                (true, 100)
+                (true, 100, false)
             }
         }
     }
 
-    fn report_send_result(&mut self, ok: bool) {
+    fn report_send_result(&mut self, ok: bool, is_gamepad: bool) {
         if !ok {
             self.fail_streak += 1;
-            if self.fail_streak == 2 {
+            if is_gamepad {
+                self.report_gamepad_inject_error();
+            } else if self.fail_streak == 2 {
                 #[cfg(windows)]
                 let need_elev = !crate::win32::window::is_elevated();
                 #[cfg(not(windows))]
@@ -593,7 +628,10 @@ pub fn execute_action_held(
         #[cfg(not(windows))]
         return true;
     }
-    if let Some(key_name) = trimmed.strip_prefix("key:").or_else(|| trimmed.strip_prefix("KEY:")) {
+    if let Some(key_name) = trimmed
+        .strip_prefix("key:")
+        .or_else(|| trimmed.strip_prefix("KEY:"))
+    {
         if let Some(vk) = parse_vk_code(key_name) {
             #[cfg(windows)]
             return crate::win32::input::send_key_tap(vk, hold_ms);
@@ -605,10 +643,7 @@ pub fn execute_action_held(
         }
         return false;
     }
-    if let Some(btn) = trimmed
-        .strip_prefix("gamepad:")
-        .or_else(|| trimmed.strip_prefix("GAMEPAD:"))
-    {
+    if let Some(btn) = parse_gamepad_action(trimmed) {
         return crate::gamepad::tap_button(btn, hold_ms.max(25));
     }
     false

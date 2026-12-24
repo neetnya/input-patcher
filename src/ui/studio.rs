@@ -41,6 +41,10 @@ impl CaptureTarget {
             Self::RepeatTarget | Self::NewRemapTo | Self::NewMacroAction
         )
     }
+
+    fn allows_gamepad(self) -> bool {
+        !matches!(self, Self::GlobalHotkey)
+    }
 }
 
 pub struct StudioDrafts {
@@ -105,7 +109,11 @@ impl StudioDrafts {
             } else {
                 0
             };
-            self.recorder = Some(InputRecorder::start(target.allows_mouse_click(), ignore_hwnd));
+            self.recorder = Some(InputRecorder::start(
+                target.allows_mouse_click(),
+                target.allows_gamepad(),
+                ignore_hwnd,
+            ));
         }
     }
 
@@ -121,7 +129,7 @@ impl StudioDrafts {
             self.capturing = None;
             self.macro_recording = true;
             self.last_macro_rec_ts = None;
-            self.recorder = Some(InputRecorder::start(true, hud_hwnd));
+            self.recorder = Some(InputRecorder::start(true, true, hud_hwnd));
         }
     }
 }
@@ -172,7 +180,7 @@ fn styled_text_edit(ui: &mut Ui, text: &mut String, width: f32, hint: &str) -> e
     )
 }
 
-/// 轮询按键录制（基于 GetAsyncKeyState，支持全键盘 + 鼠标左/右/中/侧键）和 3 秒倒计时坐标拾取
+/// 轮询按键录制（基于 GetAsyncKeyState + XInputGetState，支持键盘 + 鼠标 + XInput 手柄/扳机）和 3 秒倒计时坐标拾取
 pub fn poll_studio_captures(
     ctx: &egui::Context,
     cfg: &mut AppConfig,
@@ -254,6 +262,45 @@ pub fn poll_studio_captures(
                             }
                         }
                     }
+                    RecordedInput::Gamepad { button, .. } => {
+                        drafts.cancel_pending_captures();
+                        let gp_action = button.to_action_string();
+                        match target {
+                            CaptureTarget::RepeatTarget => {
+                                if let Some(p) = cfg.profiles.get_mut(active_idx) {
+                                    p.repeat.target = gp_action;
+                                    res.profile_changed = true;
+                                }
+                            }
+                            CaptureTarget::HoldTrigger => {
+                                if let Some(p) = cfg.profiles.get_mut(active_idx) {
+                                    p.repeat.hold_trigger_key = Some(gp_action);
+                                    res.profile_changed = true;
+                                }
+                            }
+                            CaptureTarget::NewRemapFrom => {
+                                drafts.new_remap_from = gp_action;
+                            }
+                            CaptureTarget::NewRemapTo => {
+                                drafts.new_remap_to = gp_action;
+                            }
+                            CaptureTarget::NewHoldTrigger => {
+                                let was_same = drafts.new_hold_target.is_empty()
+                                    || drafts.new_hold_target == drafts.new_hold_trigger;
+                                drafts.new_hold_trigger = gp_action.clone();
+                                if was_same {
+                                    drafts.new_hold_target = gp_action;
+                                }
+                            }
+                            CaptureTarget::NewHoldTarget => {
+                                drafts.new_hold_target = gp_action;
+                            }
+                            CaptureTarget::NewMacroAction => {
+                                drafts.new_macro_action = gp_action;
+                            }
+                            CaptureTarget::GlobalHotkey => {}
+                        }
+                    }
                 }
             }
         } else if drafts.macro_recording {
@@ -291,6 +338,24 @@ pub fn poll_studio_captures(
                             }
                             p.macro_steps.push(MacroStep {
                                 action: action.to_string(),
+                                delay_ms: 150,
+                                fixed_x: None,
+                                fixed_y: None,
+                            });
+                            drafts.last_macro_rec_ts = Some(ts_ms);
+                            res.profile_changed = true;
+                        }
+                    }
+                    RecordedInput::Gamepad { button, ts_ms } => {
+                        if let Some(p) = cfg.profiles.get_mut(active_idx) {
+                            if let Some(prev_ts) = drafts.last_macro_rec_ts {
+                                if let Some(last) = p.macro_steps.last_mut() {
+                                    last.delay_ms =
+                                        ts_ms.saturating_sub(prev_ts).clamp(20, 5000) as u32;
+                                }
+                            }
+                            p.macro_steps.push(MacroStep {
+                                action: button.to_action_string(),
                                 delay_ms: 150,
                                 fixed_x: None,
                                 fixed_y: None,
@@ -591,7 +656,7 @@ fn render_repeat_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let cap_active = drafts.capturing == Some(CaptureTarget::RepeatTarget);
                 if capture_button(ui, cap_active, "录制按键")
-                    .on_hover_text("按下键盘键或在窗外点击鼠标左/右/中/侧键，按 Esc 或再点取消")
+                    .on_hover_text("按下键盘键、XInput 手柄键（含 LT/RT）或在窗外点击鼠标，按 Esc 或再点取消")
                     .clicked()
                 {
                     drafts.toggle_capture(ui.ctx(), CaptureTarget::RepeatTarget, hud_hwnd);
@@ -610,7 +675,7 @@ fn render_repeat_tab(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let cap_active = drafts.capturing == Some(CaptureTarget::HoldTrigger);
                 if capture_button(ui, cap_active, "录制触发")
-                    .on_hover_text("按下键盘键或鼠标侧键设为 Hold 模式触发键，按 Esc 取消")
+                    .on_hover_text("按下键盘键、鼠标侧键或 XInput 手柄键（含 LT/RT）设为 Hold 触发键，按 Esc 取消")
                     .clicked()
                 {
                     drafts.toggle_capture(ui.ctx(), CaptureTarget::HoldTrigger, hud_hwnd);
@@ -777,7 +842,7 @@ fn render_macro_tab(
                     res.profile_changed = true;
                 }
                 if capture_button_labeled(ui, drafts.macro_recording, "连续录制", "停止录制 (Esc)")
-                    .on_hover_text("按下后依次敲击键盘或在窗口外点击鼠标，自动记录动作与间隔，按 Esc 结束")
+                    .on_hover_text("按下后依次敲击键盘、按 XInput 手柄键或在窗外点击鼠标，自动记录动作与间隔，按 Esc 结束")
                     .clicked()
                 {
                     drafts.toggle_macro_record(ui.ctx(), hud_hwnd);
@@ -790,7 +855,7 @@ fn render_macro_tab(
             empty_hint(
                 ui,
                 if drafts.macro_recording {
-                    "正在录制… 请按下按键或在窗外点击鼠标"
+                    "正在录制… 请按下键盘/手柄键或在窗外点击鼠标"
                 } else {
                     "暂无动作步骤"
                 },
@@ -883,7 +948,7 @@ fn render_macro_tab(
                 friendly_action_label(&drafts.new_macro_action)
             };
             if capture_button(ui, cap_active, &act_label)
-                .on_hover_text("按下键盘键或在窗外点击鼠标左/右/中键，按 Esc 或再点取消")
+                .on_hover_text("按下键盘键、XInput 手柄键（含 LT/RT）或在窗外点击鼠标，按 Esc 或再点取消")
                 .clicked()
             {
                 drafts.toggle_capture(ui.ctx(), CaptureTarget::NewMacroAction, hud_hwnd);
@@ -953,7 +1018,7 @@ fn render_remap_hold_tab(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(&r.from)
+                                egui::RichText::new(friendly_action_label(&r.from))
                                     .font(FontId::monospace(11.5))
                                     .color(ACCENT_BRIGHT),
                             );
@@ -986,7 +1051,7 @@ fn render_remap_hold_tab(
             let from_lbl = if drafts.new_remap_from.is_empty() {
                 "录制原键".to_string()
             } else {
-                drafts.new_remap_from.clone()
+                friendly_action_label(&drafts.new_remap_from)
             };
             let to_lbl = if drafts.new_remap_to.is_empty() {
                 "录制目标".to_string()
@@ -994,14 +1059,14 @@ fn render_remap_hold_tab(
                 friendly_action_label(&drafts.new_remap_to)
             };
             if capture_button(ui, cap_from, &from_lbl)
-                .on_hover_text("点击后按下键盘键或鼠标侧键")
+                .on_hover_text("点击后按下键盘键、鼠标侧键或 XInput 手柄键（含 LT/RT）")
                 .clicked()
             {
                 drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapFrom, hud_hwnd);
             }
             ui.label(egui::RichText::new("→").color(TEXT_MUTED));
             if capture_button(ui, cap_to, &to_lbl)
-                .on_hover_text("按下目标键盘键或在窗外点击鼠标左/右/中键，按 Esc 或再点取消")
+                .on_hover_text("按下目标键盘键、XInput 手柄键（含 LT/RT）或在窗外点击鼠标，按 Esc 或再点取消")
                 .clicked()
             {
                 drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapTo, hud_hwnd);
@@ -1058,7 +1123,7 @@ fn render_remap_hold_tab(
                             if h.trigger.eq_ignore_ascii_case(&h.target) {
                                 ui.label(egui::RichText::new("按").size(11.5).color(TEXT_MUTED));
                                 ui.label(
-                                    egui::RichText::new(&h.trigger)
+                                    egui::RichText::new(friendly_action_label(&h.trigger))
                                         .font(FontId::monospace(11.5))
                                         .color(AMBER_BRIGHT),
                                 );
@@ -1070,7 +1135,7 @@ fn render_remap_hold_tab(
                             } else {
                                 ui.label(egui::RichText::new("按").size(11.5).color(TEXT_MUTED));
                                 ui.label(
-                                    egui::RichText::new(&h.trigger)
+                                    egui::RichText::new(friendly_action_label(&h.trigger))
                                         .font(FontId::monospace(11.5))
                                         .color(AMBER_BRIGHT),
                                 );
@@ -1080,7 +1145,7 @@ fn render_remap_hold_tab(
                                         .color(TEXT_MUTED),
                                 );
                                 ui.label(
-                                    egui::RichText::new(&h.target)
+                                    egui::RichText::new(friendly_action_label(&h.target))
                                         .font(FontId::monospace(11.5))
                                         .color(TEXT_PRIMARY),
                                 );
@@ -1108,12 +1173,12 @@ fn render_remap_hold_tab(
             let trig_lbl = if drafts.new_hold_trigger.is_empty() {
                 "选开关键".to_string()
             } else {
-                drafts.new_hold_trigger.clone()
+                friendly_action_label(&drafts.new_hold_trigger)
             };
             let tgt_lbl = if drafts.new_hold_target.is_empty() {
                 "长按目标键".to_string()
             } else {
-                drafts.new_hold_target.clone()
+                friendly_action_label(&drafts.new_hold_target)
             };
             ui.label(egui::RichText::new("按").size(11.5).color(TEXT_MUTED));
             if capture_button(ui, cap_trig, &trig_lbl)

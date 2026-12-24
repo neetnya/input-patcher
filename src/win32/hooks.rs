@@ -1,4 +1,7 @@
-use crate::config::{parse_vk_code, vk_to_key_name, ProfileConfig, ProfileMode, TriggerMode};
+use crate::config::{
+    parse_gamepad_action, parse_vk_code, vk_to_key_name, GamepadButton, ProfileConfig, ProfileMode,
+    TriggerMode,
+};
 use crate::engine::EngineCommand;
 use crate::win32::input::INJECTED_MAGIC;
 use crate::win32::window::{get_foreground_process_name, is_cursor_over_window};
@@ -6,12 +9,13 @@ use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, HHOOK, KBDLLHOOKSTRUCT, MSG,
@@ -19,24 +23,63 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-#[derive(Default)]
+/// LT/RT 模拟扳机判定为“按下”的阈值（0~255，128 约为半程）。
+const XINPUT_TRIGGER_THRESHOLD: u8 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerKey {
+    Vk(u16),
+    Gamepad(GamepadButton),
+}
+
+impl TriggerKey {
+    fn parse(raw: &str) -> Option<Self> {
+        if let Some(btn) = parse_gamepad_action(raw) {
+            return Some(Self::Gamepad(btn));
+        }
+        parse_vk_code(raw).map(Self::Vk)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    Vk(u16),
+    Gamepad(GamepadButton),
+}
+
+impl HoldTarget {
+    fn parse(raw: &str) -> Option<Self> {
+        if let Some(btn) = parse_gamepad_action(raw) {
+            return Some(Self::Gamepad(btn));
+        }
+        parse_vk_code(raw).map(Self::Vk)
+    }
+
+    fn to_command(self) -> EngineCommand {
+        match self {
+            Self::Vk(vk) => EngineCommand::ToggleKeyHold { vk },
+            Self::Gamepad(button) => EngineCommand::ToggleGamepadHold { button },
+        }
+    }
+}
+
 struct CompiledToggleHold {
-    trigger_vk: u16,
-    target_vk: u16,
-    cancel_vks: Vec<u16>,
+    trigger: TriggerKey,
+    target: HoldTarget,
+    cancel_keys: Vec<TriggerKey>,
 }
 
 struct CompiledRemap {
-    from_vk: u16,
+    from: TriggerKey,
     action: String,
     fixed_x: Option<i32>,
     fixed_y: Option<i32>,
 }
 
-/// 预编译后的钩子规则表：全部采用纯整数 VK 码，避免低级钩子回调热路径上进行任何字符串解析或堆分配。
+/// 预编译后的钩子与手柄监听规则表：全部采用纯整数 VK 码与枚举，避免回调热路径上做字符串解析或堆分配。
 #[derive(Default)]
 struct CompiledHookRules {
-    hold_turbo_vk: Option<u16>,
+    hold_turbo_trigger: Option<TriggerKey>,
     toggle_holds: Vec<CompiledToggleHold>,
     remaps: Vec<CompiledRemap>,
 }
@@ -48,29 +91,33 @@ impl CompiledHookRules {
         };
         let mut out = Self::default();
         if p.mode == ProfileMode::Repeat && p.repeat.trigger == TriggerMode::Hold {
-            out.hold_turbo_vk = p.repeat.hold_trigger_key.as_deref().and_then(parse_vk_code);
+            out.hold_turbo_trigger = p
+                .repeat
+                .hold_trigger_key
+                .as_deref()
+                .and_then(TriggerKey::parse);
         }
         if p.mode == ProfileMode::KeyPatch {
             for rule in &p.toggle_holds {
-                if let (Some(trigger_vk), Some(target_vk)) =
-                    (parse_vk_code(&rule.trigger), parse_vk_code(&rule.target))
+                if let (Some(trigger), Some(target)) =
+                    (TriggerKey::parse(&rule.trigger), HoldTarget::parse(&rule.target))
                 {
-                    let cancel_vks = rule
+                    let cancel_keys = rule
                         .cancel_keys
                         .iter()
-                        .filter_map(|k| parse_vk_code(k))
+                        .filter_map(|k| TriggerKey::parse(k))
                         .collect();
                     out.toggle_holds.push(CompiledToggleHold {
-                        trigger_vk,
-                        target_vk,
-                        cancel_vks,
+                        trigger,
+                        target,
+                        cancel_keys,
                     });
                 }
             }
             for rule in &p.remaps {
-                if let Some(from_vk) = parse_vk_code(&rule.from) {
+                if let Some(from) = TriggerKey::parse(&rule.from) {
                     out.remaps.push(CompiledRemap {
-                        from_vk,
+                        from,
                         action: rule.to.clone(),
                         fixed_x: rule.fixed_x,
                         fixed_y: rule.fixed_y,
@@ -79,6 +126,23 @@ impl CompiledHookRules {
             }
         }
         out
+    }
+
+    fn needs_gamepad_polling(&self) -> bool {
+        if matches!(self.hold_turbo_trigger, Some(TriggerKey::Gamepad(_))) {
+            return true;
+        }
+        if self.toggle_holds.iter().any(|r| {
+            matches!(r.trigger, TriggerKey::Gamepad(_))
+                || r.cancel_keys
+                    .iter()
+                    .any(|k| matches!(k, TriggerKey::Gamepad(_)))
+        }) {
+            return true;
+        }
+        self.remaps
+            .iter()
+            .any(|r| matches!(r.from, TriggerKey::Gamepad(_)))
     }
 }
 
@@ -100,9 +164,11 @@ struct HookContext {
     boot_time: Instant,
     last_esc_ms: AtomicU64,
     hold_turbo_down: AtomicBool,
+    gamepad_hold_turbo_down: AtomicBool,
     /// 物理按键按下状态位图，用于过滤 Windows 自动重复（Auto-Repeat）的 WM_KEYDOWN
     key_down: [AtomicBool; 256],
     hook_tid: AtomicU32,
+    shutdown_requested: AtomicBool,
 }
 
 static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
@@ -127,11 +193,13 @@ pub fn refresh_compiled_rules(profile: Option<&ProfileConfig>) {
 pub fn reset_hold_turbo_down() {
     if let Some(ctx) = HOOK_CTX.get() {
         ctx.hold_turbo_down.store(false, Ordering::Relaxed);
+        ctx.gamepad_hold_turbo_down.store(false, Ordering::Relaxed);
     }
 }
 
 pub fn shutdown_hook_thread() {
     if let Some(ctx) = HOOK_CTX.get() {
+        ctx.shutdown_requested.store(true, Ordering::Release);
         let tid = ctx.hook_tid.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
@@ -157,8 +225,12 @@ pub fn is_hooks_armed() -> bool {
 pub fn set_hooks_armed(armed: bool) {
     if let Some(ctx) = HOOK_CTX.get() {
         ctx.hooks_armed.store(armed, Ordering::Relaxed);
-        if !armed && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
-            let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+        if !armed {
+            let was_vk = ctx.hold_turbo_down.swap(false, Ordering::Relaxed);
+            let was_gp = ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed);
+            if was_vk || was_gp {
+                let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+            }
         }
     }
 }
@@ -172,18 +244,54 @@ pub fn toggle_hooks_armed() -> bool {
 pub fn set_hooks_suspended(suspended: bool) {
     if let Some(ctx) = HOOK_CTX.get() {
         ctx.hooks_suspended.store(suspended, Ordering::Relaxed);
-        if suspended && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
-            let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+        if suspended {
+            let was_vk = ctx.hold_turbo_down.swap(false, Ordering::Relaxed);
+            let was_gp = ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed);
+            if was_vk || was_gp {
+                let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+            }
         }
     }
 }
 
-/// 基于 `GetAsyncKeyState` 的高可靠键鼠录制器：
-/// 不受 `WH_KEYBOARD_LL` 被杀软/反作弊/UIPI/输入法拦截的影响，全局 100% 捕获所有键盘与鼠标按键。
+/// 读取单个 XInput 控制器状态并合并进 16 键位图；返回该控制器是否在线。
+fn poll_xinput_slot(user_idx: u32, down: &mut [bool; 16]) -> bool {
+    let mut state = XINPUT_STATE::default();
+    let err = unsafe { XInputGetState(user_idx, &mut state) };
+    if err != 0 {
+        return false;
+    }
+    let mask = state.Gamepad.wButtons.0;
+    for btn in GamepadButton::ALL {
+        let pressed = match btn {
+            GamepadButton::Lt => state.Gamepad.bLeftTrigger >= XINPUT_TRIGGER_THRESHOLD,
+            GamepadButton::Rt => state.Gamepad.bRightTrigger >= XINPUT_TRIGGER_THRESHOLD,
+            _ => btn.xinput_bit().is_some_and(|bit| (mask & bit) != 0),
+        };
+        if pressed {
+            down[btn.index()] = true;
+        }
+    }
+    true
+}
+
+/// 读取全部 0..4 号 XInput 手柄的合并按键状态（用于按键录制）。
+fn poll_xinput_buttons_all() -> [bool; 16] {
+    let mut down = [false; 16];
+    for user_idx in 0u32..4 {
+        let _ = poll_xinput_slot(user_idx, &mut down);
+    }
+    down
+}
+
+/// 基于 `GetAsyncKeyState` + `XInputGetState` 的高可靠键鼠/手柄录制器：
+/// 不受 `WH_KEYBOARD_LL` 被杀软/反作弊/UIPI/输入法拦截的影响，全局捕获键盘、鼠标与 XInput 手柄按键（含 LT/RT）。
 pub struct InputRecorder {
     prev_down: [bool; 256],
+    prev_gamepad: [bool; 16],
     started_at: Instant,
     allow_mouse_click: bool,
+    allow_gamepad: bool,
     ignore_mouse_over_hwnd: isize,
 }
 
@@ -192,6 +300,7 @@ pub enum RecordedInput {
     Cancelled,
     Key { name: String, ts_ms: u64 },
     Mouse { action: &'static str, ts_ms: u64 },
+    Gamepad { button: GamepadButton, ts_ms: u64 },
 }
 
 /// 所有参与录制的键盘虚拟键码（刻意排除泛化修饰键 0x10/0x11/0x12，避免与 LShift/LCtrl/LAlt 重复触发）
@@ -211,16 +320,27 @@ fn is_vk_physically_down(vk: u16) -> bool {
 }
 
 impl InputRecorder {
-    pub fn start(allow_mouse_click: bool, ignore_mouse_over_hwnd: isize) -> Self {
+    pub fn start(
+        allow_mouse_click: bool,
+        allow_gamepad: bool,
+        ignore_mouse_over_hwnd: isize,
+    ) -> Self {
         let mut prev_down = [false; 256];
         // 先拍下当前物理按键快照，防止点录制按钮或按住未松的键误触发
         for vk in 1u16..=254 {
             prev_down[vk as usize] = is_vk_physically_down(vk);
         }
+        let prev_gamepad = if allow_gamepad {
+            poll_xinput_buttons_all()
+        } else {
+            [false; 16]
+        };
         Self {
             prev_down,
+            prev_gamepad,
             started_at: Instant::now(),
             allow_mouse_click,
+            allow_gamepad,
             ignore_mouse_over_hwnd,
         }
     }
@@ -274,13 +394,135 @@ impl InputRecorder {
         ] {
             let down = is_vk_physically_down(vk);
             let idx = vk as usize;
-            if self.allow_mouse_click && past_debounce && !over_ignored_hud && down && !self.prev_down[idx] {
+            if self.allow_mouse_click
+                && past_debounce
+                && !over_ignored_hud
+                && down
+                && !self.prev_down[idx]
+            {
                 out.push(RecordedInput::Mouse { action, ts_ms });
             }
             self.prev_down[idx] = down;
         }
 
+        // 5. XInput 手柄按键与 LT/RT 扳机上升沿检测
+        if self.allow_gamepad {
+            let curr_gp = poll_xinput_buttons_all();
+            for btn in GamepadButton::ALL {
+                let idx = btn.index();
+                if curr_gp[idx] && !self.prev_gamepad[idx] {
+                    out.push(RecordedInput::Gamepad { button: btn, ts_ms });
+                }
+            }
+            self.prev_gamepad = curr_gp;
+        }
+
         out
+    }
+}
+
+/// 后台 XInput 监听线程：仅在当前预设包含手柄触发规则且未暂停时以 ~125Hz 轮询已连接控制器。
+fn run_gamepad_poll_loop() {
+    let mut prev_down = [false; 16];
+    let mut slot_connected = [true; 4];
+    let mut slot_last_probe: [Option<Instant>; 4] = [None; 4];
+
+    loop {
+        let Some(ctx) = HOOK_CTX.get() else {
+            break;
+        };
+        if ctx.shutdown_requested.load(Ordering::Acquire) {
+            break;
+        }
+
+        let active = ctx.hooks_armed.load(Ordering::Relaxed)
+            && !ctx.hooks_suspended.load(Ordering::Relaxed);
+
+        let needs_poll = active
+            && ctx
+                .compiled
+                .read()
+                .ok()
+                .is_some_and(|r| r.needs_gamepad_polling());
+
+        if !needs_poll {
+            if ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed) {
+                let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+            }
+            prev_down = [false; 16];
+            thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+
+        let now = Instant::now();
+        let mut curr_down = [false; 16];
+        for idx in 0..4usize {
+            if !slot_connected[idx] {
+                let due = slot_last_probe[idx]
+                    .map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+                if !due {
+                    continue;
+                }
+            }
+            let online = poll_xinput_slot(idx as u32, &mut curr_down);
+            slot_connected[idx] = online;
+            if !online {
+                slot_last_probe[idx] = Some(now);
+            }
+        }
+
+        if let Ok(rules) = ctx.compiled.read() {
+            // 1. Hold-to-Turbo 手柄触发
+            if let Some(TriggerKey::Gamepad(btn)) = rules.hold_turbo_trigger {
+                let idx = btn.index();
+                if curr_down[idx] && !prev_down[idx] {
+                    if !ctx.gamepad_hold_turbo_down.swap(true, Ordering::Relaxed) {
+                        let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
+                    }
+                } else if !curr_down[idx] && prev_down[idx] {
+                    if ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed) {
+                        let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+                    }
+                }
+            } else if ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed) {
+                let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
+            }
+
+            // 2. Toggle Hold 手柄取消键与开关键
+            for rule in &rules.toggle_holds {
+                for cancel in &rule.cancel_keys {
+                    if let TriggerKey::Gamepad(btn) = *cancel {
+                        let idx = btn.index();
+                        if curr_down[idx] && !prev_down[idx] {
+                            let _ = ctx.engine_tx.send(EngineCommand::ReleaseAllHolds);
+                        }
+                    }
+                }
+                if let TriggerKey::Gamepad(btn) = rule.trigger {
+                    let idx = btn.index();
+                    if curr_down[idx] && !prev_down[idx] {
+                        let _ = ctx.engine_tx.send(rule.target.to_command());
+                    }
+                }
+            }
+
+            // 3. Quick Remap 手柄原键
+            for rule in &rules.remaps {
+                if let TriggerKey::Gamepad(btn) = rule.from {
+                    let idx = btn.index();
+                    if curr_down[idx] && !prev_down[idx] {
+                        let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
+                            action: rule.action.clone(),
+                            fixed_x: rule.fixed_x,
+                            fixed_y: rule.fixed_y,
+                        });
+                    }
+                }
+            }
+        }
+
+        prev_down = curr_down;
+        thread::sleep(Duration::from_millis(8));
     }
 }
 
@@ -304,48 +546,63 @@ pub fn spawn_hook_thread(
         boot_time: Instant::now(),
         last_esc_ms: AtomicU64::new(0),
         hold_turbo_down: AtomicBool::new(false),
+        gamepad_hold_turbo_down: AtomicBool::new(false),
         key_down: std::array::from_fn(|_| AtomicBool::new(false)),
         hook_tid: AtomicU32::new(0),
+        shutdown_requested: AtomicBool::new(false),
     });
+
+    let gamepad_handle = thread::Builder::new()
+        .name("InputPatcher.Gamepad".to_string())
+        .spawn(run_gamepad_poll_loop)
+        .ok();
 
     thread::Builder::new()
         .name("InputPatcher.Hooks".to_string())
-        .spawn(move || unsafe {
+        .spawn(move || {
+            unsafe {
+                if let Some(ctx) = HOOK_CTX.get() {
+                    ctx.hook_tid.store(GetCurrentThreadId(), Ordering::Release);
+                }
+
+                let hmod = GetModuleHandleW(None)
+                    .map(HINSTANCE::from)
+                    .unwrap_or_default();
+                let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0)
+                    .unwrap_or(HHOOK::default());
+                let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0)
+                    .unwrap_or(HHOOK::default());
+                let fg_hook: HWINEVENTHOOK = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(foreground_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if !fg_hook.is_invalid() {
+                    let _ = UnhookWinEvent(fg_hook);
+                }
+                if !kb_hook.0.is_null() {
+                    let _ = UnhookWindowsHookEx(kb_hook);
+                }
+                if !ms_hook.0.is_null() {
+                    let _ = UnhookWindowsHookEx(ms_hook);
+                }
+            }
             if let Some(ctx) = HOOK_CTX.get() {
-                ctx.hook_tid.store(GetCurrentThreadId(), Ordering::Release);
+                ctx.shutdown_requested.store(true, Ordering::Release);
             }
-
-            let hmod = GetModuleHandleW(None)
-                .map(HINSTANCE::from)
-                .unwrap_or_default();
-            let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hmod, 0)
-                .unwrap_or(HHOOK::default());
-            let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hmod, 0)
-                .unwrap_or(HHOOK::default());
-            let fg_hook: HWINEVENTHOOK = SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(foreground_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            if !fg_hook.is_invalid() {
-                let _ = UnhookWinEvent(fg_hook);
-            }
-            if !kb_hook.0.is_null() {
-                let _ = UnhookWindowsHookEx(kb_hook);
-            }
-            if !ms_hook.0.is_null() {
-                let _ = UnhookWindowsHookEx(ms_hook);
+            if let Some(h) = gamepad_handle {
+                let _ = h.join();
             }
         })
         .expect("failed to spawn hook thread")
@@ -404,6 +661,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let prev = ctx.last_esc_ms.swap(now_ms, Ordering::Relaxed);
         if prev > 0 && now_ms.saturating_sub(prev) <= 400 {
             ctx.hold_turbo_down.store(false, Ordering::Relaxed);
+            ctx.gamepad_hold_turbo_down.store(false, Ordering::Relaxed);
             let _ = ctx.engine_tx.send(EngineCommand::StopAll {
                 reason: Some("双击 Esc 已急停".to_string()),
             });
@@ -418,8 +676,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         return CallNextHookEx(None, code, wparam, lparam);
     };
 
+    let trig_vk = TriggerKey::Vk(vk);
+
     // 2. Hold-to-Turbo（仅在「通用连发 + 按住触发」模式下生效）
-    if rules.hold_turbo_vk == Some(vk) {
+    if rules.hold_turbo_trigger == Some(trig_vk) {
         if is_down && !ctx.hold_turbo_down.swap(true, Ordering::Relaxed) {
             let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
         } else if is_up && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
@@ -430,21 +690,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
     // 3. Toggle Hold & Quick Remap（仅在「键位补丁」模式下生效，屏蔽 Auto-Repeat 误触发）
     for rule in &rules.toggle_holds {
-        if is_fresh_down && rule.cancel_vks.contains(&vk) {
+        if is_fresh_down && rule.cancel_keys.contains(&trig_vk) {
             let _ = ctx.engine_tx.send(EngineCommand::ReleaseAllHolds);
         }
-        if rule.trigger_vk == vk {
+        if rule.trigger == trig_vk {
             if is_fresh_down {
-                let _ = ctx
-                    .engine_tx
-                    .send(EngineCommand::ToggleKeyHold { vk: rule.target_vk });
+                let _ = ctx.engine_tx.send(rule.target.to_command());
             }
             return LRESULT(1);
         }
     }
 
     for rule in &rules.remaps {
-        if rule.from_vk == vk {
+        if rule.from == trig_vk {
             if is_fresh_down {
                 let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
                     action: rule.action.clone(),
@@ -488,12 +746,13 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         _ => return CallNextHookEx(None, code, wparam, lparam),
     };
     let is_down = msg == WM_XBUTTONDOWN;
+    let trig_vk = TriggerKey::Vk(vk);
 
     let Ok(rules) = ctx.compiled.try_read() else {
         return CallNextHookEx(None, code, wparam, lparam);
     };
 
-    if rules.hold_turbo_vk == Some(vk) {
+    if rules.hold_turbo_trigger == Some(trig_vk) {
         if is_down && !ctx.hold_turbo_down.swap(true, Ordering::Relaxed) {
             let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
         } else if !is_down && ctx.hold_turbo_down.swap(false, Ordering::Relaxed) {
@@ -503,21 +762,19 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
 
     for rule in &rules.toggle_holds {
-        if is_down && rule.cancel_vks.contains(&vk) {
+        if is_down && rule.cancel_keys.contains(&trig_vk) {
             let _ = ctx.engine_tx.send(EngineCommand::ReleaseAllHolds);
         }
-        if rule.trigger_vk == vk {
+        if rule.trigger == trig_vk {
             if is_down {
-                let _ = ctx
-                    .engine_tx
-                    .send(EngineCommand::ToggleKeyHold { vk: rule.target_vk });
+                let _ = ctx.engine_tx.send(rule.target.to_command());
             }
             return LRESULT(1);
         }
     }
 
     for rule in &rules.remaps {
-        if rule.from_vk == vk {
+        if rule.from == trig_vk {
             if is_down {
                 let _ = ctx.engine_tx.send(EngineCommand::FireOnce {
                     action: rule.action.clone(),
