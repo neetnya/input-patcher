@@ -63,7 +63,9 @@ pub fn paint_status_dot(ui: &mut Ui, center: Pos2, tone: LiveTone) {
 pub fn status_pill(ui: &mut Ui, text: &str, tone: LiveTone) -> Response {
     let font = FontId::proportional(11.5);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, tone.bright());
-    let w = (galley.size().x + 26.0).min(168.0);
+    let needed_w = galley.size().x + 26.0;
+    let truncated = needed_w > 168.0;
+    let w = needed_w.min(168.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click_and_drag());
 
     {
@@ -97,7 +99,11 @@ pub fn status_pill(ui: &mut Ui, text: &str, tone: LiveTone) -> Response {
         tone.bright(),
     );
 
-    resp
+    if truncated {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
 }
 
 /// 矢量图标按钮（清晰悬停态、激活态、危险态）
@@ -692,11 +698,13 @@ pub fn friendly_action_label(action: &str) -> String {
     if t.eq_ignore_ascii_case("mouse_middle") {
         return "鼠标中键".to_string();
     }
-    if let Some(k) = t.strip_prefix("key:").or_else(|| t.strip_prefix("KEY:")) {
-        return format!("按键 {}", k);
-    }
-    if let Some(b) = t.strip_prefix("gamepad:").or_else(|| t.strip_prefix("GAMEPAD:")) {
-        return format!("手柄 {}", b);
+    if let Some((prefix, rest)) = t.split_once(':') {
+        if prefix.eq_ignore_ascii_case("key") {
+            return format!("按键 {}", rest);
+        }
+        if prefix.eq_ignore_ascii_case("gamepad") {
+            return format!("手柄 {}", rest);
+        }
     }
     t.to_string()
 }

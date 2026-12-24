@@ -136,16 +136,10 @@ pub fn parse_gamepad_button_name(name: &str) -> Option<GamepadButton> {
 /// 解析带 `gamepad:` 前缀的动作/触发键字符串（如 `"gamepad:A"`、`"gamepad:RT"`）。
 pub fn parse_gamepad_action(action: &str) -> Option<GamepadButton> {
     let trimmed = action.trim();
-    let rest = trimmed
-        .strip_prefix("gamepad:")
-        .or_else(|| trimmed.strip_prefix("GAMEPAD:"))
-        .or_else(|| {
-            if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("gamepad:") {
-                Some(&trimmed[8..])
-            } else {
-                None
-            }
-        })?;
+    let (prefix, rest) = trimmed.split_once(':')?;
+    if !prefix.eq_ignore_ascii_case("gamepad") {
+        return None;
+    }
     parse_gamepad_button_name(rest)
 }
 
@@ -623,5 +617,8 @@ mod tests {
         assert_eq!(parse_gamepad_action("Gamepad:L2"), Some(GamepadButton::Lt));
         assert_eq!(parse_gamepad_action("A"), None);
         assert_eq!(parse_vk_code("gamepad:A"), None);
+        // 多字节 UTF-8 字符串（长度 >= 8 且第 8 字节非字符边界）不应 panic
+        assert_eq!(parse_gamepad_action("手柄按键"), None);
+        assert_eq!(parse_gamepad_action("中文测试动作:A"), None);
     }
 }

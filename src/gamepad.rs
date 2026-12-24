@@ -1,17 +1,48 @@
-//! V3 可选模块：虚拟 Xbox 360 手柄支持（基于 ViGEmBus）。
+//! 虚拟 Xbox 360 手柄支持（基于 ViGEmBus）。
 //!
-//! 默认构建不启用该模块，避免未安装 ViGEmBus 驱动的机器报错；
-//! 使用 `cargo build --release --features gamepad` 即可启用手柄连发、LT/RT 扳机、长按锁定等功能。
+//! 按需懒连接 ViGEmBus 驱动；未安装驱动时不影响键鼠与 XInput 手柄监听功能，
+//! 安装驱动后无需重启软件即可输出虚拟 Xbox 360 手柄按键、LT/RT 扳机与长按锁定。
 
+#[cfg(not(windows))]
 use crate::config::GamepadButton;
 
-#[cfg(all(windows, feature = "gamepad"))]
+#[cfg(windows)]
 mod imp {
     use crate::config::GamepadButton;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
     use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
+    use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+
+    const NO_VIRTUAL_SLOT: u8 = u8::MAX;
+
+    /// 当前由本程序通过 ViGEmBus 创建的虚拟 Xbox 360 手柄所占用的 XInput 槽位（0..3），未连接时为 `NO_VIRTUAL_SLOT`。
+    /// 供 XInput 监听轮询排除自身注入的虚拟手柄，避免“手柄触发 + 虚拟手柄输出”形成自反馈死锁。
+    static VIRTUAL_PAD_SLOT: AtomicU8 = AtomicU8::new(NO_VIRTUAL_SLOT);
+
+    fn probe_connected_xinput_slots() -> [bool; 4] {
+        let mut connected = [false; 4];
+        for (i, slot) in connected.iter_mut().enumerate() {
+            let mut state = XINPUT_STATE::default();
+            *slot = unsafe { XInputGetState(i as u32, &mut state) == 0 };
+        }
+        connected
+    }
+
+    fn detect_new_xinput_slot(before: &[bool; 4]) -> Option<u8> {
+        for attempt in 0..10 {
+            let after = probe_connected_xinput_slots();
+            if let Some(idx) = (0..4).find(|&i| after[i] && !before[i]) {
+                return Some(idx as u8);
+            }
+            if attempt < 9 {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        None
+    }
 
     struct PadState {
         target: Option<Xbox360Wired<Client>>,
@@ -32,22 +63,37 @@ mod imp {
             }
         }
 
+        fn reset_connection(&mut self) {
+            self.target = None;
+            self.held_buttons = 0;
+            self.held_lt = false;
+            self.held_rt = false;
+            VIRTUAL_PAD_SLOT.store(NO_VIRTUAL_SLOT, Ordering::Release);
+        }
+
         /// 按需连接 ViGEmBus；若此前连接失败，每隔 2 秒允许重试（无需重启软件即可识别新装驱动）。
         fn ensure_pad(&mut self) -> Option<&mut Xbox360Wired<Client>> {
             if self.target.is_none() {
                 let can_retry = self
                     .last_connect_attempt
-                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(2));
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
                 if !can_retry {
                     return None;
                 }
                 self.last_connect_attempt = Some(Instant::now());
+                let before_slots = probe_connected_xinput_slots();
                 self.target = Client::connect().ok().and_then(|client| {
                     let mut target = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
                     target.plugin().ok()?;
                     target.wait_ready().ok()?;
                     Some(target)
                 });
+                if self.target.is_some() {
+                    let slot = detect_new_xinput_slot(&before_slots).unwrap_or(NO_VIRTUAL_SLOT);
+                    VIRTUAL_PAD_SLOT.store(slot, Ordering::Release);
+                } else {
+                    VIRTUAL_PAD_SLOT.store(NO_VIRTUAL_SLOT, Ordering::Release);
+                }
             }
             self.target.as_mut()
         }
@@ -87,8 +133,13 @@ mod imp {
         }
     }
 
-    pub fn is_supported() -> bool {
-        true
+    pub fn virtual_slot() -> Option<u32> {
+        let slot = VIRTUAL_PAD_SLOT.load(Ordering::Acquire);
+        if slot < 4 {
+            Some(slot as u32)
+        } else {
+            None
+        }
     }
 
     pub fn tap_button(btn: GamepadButton, hold_ms: u64) -> bool {
@@ -105,7 +156,7 @@ mod imp {
                 return false;
             };
             if pad.update(&report).is_err() {
-                state.target = None;
+                state.reset_connection();
                 return false;
             }
         }
@@ -120,7 +171,7 @@ mod imp {
             return false;
         };
         if pad.update(&report).is_err() {
-            state.target = None;
+            state.reset_connection();
             return false;
         }
         true
@@ -152,10 +203,15 @@ mod imp {
         report.right_trigger = if next_rt { 255 } else { 0 };
 
         let Some(pad) = state.ensure_pad() else {
+            if !down {
+                state.held_buttons = next_buttons;
+                state.held_lt = next_lt;
+                state.held_rt = next_rt;
+            }
             return false;
         };
         if pad.update(&report).is_err() {
-            state.target = None;
+            state.reset_connection();
             return false;
         }
         state.held_buttons = next_buttons;
@@ -181,23 +237,23 @@ mod imp {
     }
 }
 
-#[cfg(all(windows, feature = "gamepad"))]
-pub use imp::{is_supported, release_all_buttons, set_button_held, tap_button};
+#[cfg(windows)]
+pub use imp::{release_all_buttons, set_button_held, tap_button, virtual_slot};
 
-#[cfg(not(all(windows, feature = "gamepad")))]
-pub fn is_supported() -> bool {
-    false
+#[cfg(not(windows))]
+pub fn virtual_slot() -> Option<u32> {
+    None
 }
 
-#[cfg(not(all(windows, feature = "gamepad")))]
+#[cfg(not(windows))]
 pub fn tap_button(_btn: GamepadButton, _hold_ms: u64) -> bool {
     false
 }
 
-#[cfg(not(all(windows, feature = "gamepad")))]
+#[cfg(not(windows))]
 pub fn set_button_held(_btn: GamepadButton, _down: bool) -> bool {
     false
 }
 
-#[cfg(not(all(windows, feature = "gamepad")))]
+#[cfg(not(windows))]
 pub fn release_all_buttons() {}

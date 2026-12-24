@@ -1045,47 +1045,51 @@ fn render_remap_hold_tab(
         }
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let cap_from = drafts.capturing == Some(CaptureTarget::NewRemapFrom);
-            let cap_to = drafts.capturing == Some(CaptureTarget::NewRemapTo);
-            let from_lbl = if drafts.new_remap_from.is_empty() {
-                "录制原键".to_string()
-            } else {
-                friendly_action_label(&drafts.new_remap_from)
-            };
-            let to_lbl = if drafts.new_remap_to.is_empty() {
-                "录制目标".to_string()
-            } else {
-                friendly_action_label(&drafts.new_remap_to)
-            };
-            if capture_button(ui, cap_from, &from_lbl)
-                .on_hover_text("点击后按下键盘键、鼠标侧键或 XInput 手柄键（含 LT/RT）")
-                .clicked()
-            {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapFrom, hud_hwnd);
-            }
-            ui.label(egui::RichText::new("→").color(TEXT_MUTED));
-            if capture_button(ui, cap_to, &to_lbl)
-                .on_hover_text("按下目标键盘键、XInput 手柄键（含 LT/RT）或在窗外点击鼠标，按 Esc 或再点取消")
-                .clicked()
-            {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapTo, hud_hwnd);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if subtle_action_button(ui, Icon::Plus, "添加", false).clicked()
-                    && !drafts.new_remap_from.trim().is_empty()
-                    && !drafts.new_remap_to.trim().is_empty()
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(ui.available_width(), 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let cap_from = drafts.capturing == Some(CaptureTarget::NewRemapFrom);
+                let cap_to = drafts.capturing == Some(CaptureTarget::NewRemapTo);
+                let from_lbl = if drafts.new_remap_from.is_empty() {
+                    "录制原键".to_string()
+                } else {
+                    friendly_action_label(&drafts.new_remap_from)
+                };
+                let to_lbl = if drafts.new_remap_to.is_empty() {
+                    "录制目标".to_string()
+                } else {
+                    friendly_action_label(&drafts.new_remap_to)
+                };
+                if capture_button(ui, cap_from, &from_lbl)
+                    .on_hover_text("点击后按下键盘键、鼠标侧键或 XInput 手柄键（含 LT/RT）")
+                    .clicked()
                 {
-                    p.remaps.push(RemapRule {
-                        from: drafts.new_remap_from.trim().to_string(),
-                        to: drafts.new_remap_to.trim().to_string(),
-                        fixed_x: None,
-                        fixed_y: None,
-                    });
-                    res.profile_changed = true;
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapFrom, hud_hwnd);
                 }
-            });
-        });
+                ui.label(egui::RichText::new("→").color(TEXT_MUTED));
+                if capture_button(ui, cap_to, &to_lbl)
+                    .on_hover_text("按下目标键盘键、XInput 手柄键（含 LT/RT）或在窗外点击鼠标，按 Esc 或再点取消")
+                    .clicked()
+                {
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::NewRemapTo, hud_hwnd);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_action_button(ui, Icon::Plus, "添加", false).clicked()
+                        && !drafts.new_remap_from.trim().is_empty()
+                        && !drafts.new_remap_to.trim().is_empty()
+                    {
+                        p.remaps.push(RemapRule {
+                            from: drafts.new_remap_from.trim().to_string(),
+                            to: drafts.new_remap_to.trim().to_string(),
+                            fixed_x: None,
+                            fixed_y: None,
+                        });
+                        res.profile_changed = true;
+                    }
+                });
+            },
+        );
     });
 
     ui.add_space(7.0);
@@ -1167,47 +1171,51 @@ fn render_remap_hold_tab(
         }
 
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let cap_trig = drafts.capturing == Some(CaptureTarget::NewHoldTrigger);
-            let cap_tgt = drafts.capturing == Some(CaptureTarget::NewHoldTarget);
-            let trig_lbl = if drafts.new_hold_trigger.is_empty() {
-                "选开关键".to_string()
-            } else {
-                friendly_action_label(&drafts.new_hold_trigger)
-            };
-            let tgt_lbl = if drafts.new_hold_target.is_empty() {
-                "长按目标键".to_string()
-            } else {
-                friendly_action_label(&drafts.new_hold_target)
-            };
-            ui.label(egui::RichText::new("按").size(11.5).color(TEXT_MUTED));
-            if capture_button(ui, cap_trig, &trig_lbl)
-                .on_hover_text("录完开关键会自动同步为目标键；如需用不同键，再点右侧修改目标键")
-                .clicked()
-            {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTrigger, hud_hwnd);
-            }
-            ui.label(egui::RichText::new("长按").size(11.5).color(TEXT_MUTED));
-            if capture_button(ui, cap_tgt, &tgt_lbl)
-                .on_hover_text("系统帮你持续按住不放的目标键")
-                .clicked()
-            {
-                drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTarget, hud_hwnd);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if subtle_action_button(ui, Icon::Plus, "添加", false).clicked()
-                    && !drafts.new_hold_trigger.trim().is_empty()
-                    && !drafts.new_hold_target.trim().is_empty()
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(ui.available_width(), 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let cap_trig = drafts.capturing == Some(CaptureTarget::NewHoldTrigger);
+                let cap_tgt = drafts.capturing == Some(CaptureTarget::NewHoldTarget);
+                let trig_lbl = if drafts.new_hold_trigger.is_empty() {
+                    "选开关键".to_string()
+                } else {
+                    friendly_action_label(&drafts.new_hold_trigger)
+                };
+                let tgt_lbl = if drafts.new_hold_target.is_empty() {
+                    "长按目标键".to_string()
+                } else {
+                    friendly_action_label(&drafts.new_hold_target)
+                };
+                ui.label(egui::RichText::new("按").size(11.5).color(TEXT_MUTED));
+                if capture_button(ui, cap_trig, &trig_lbl)
+                    .on_hover_text("录完开关键会自动同步为目标键；如需用不同键，再点右侧修改目标键")
+                    .clicked()
                 {
-                    p.toggle_holds.push(ToggleHoldRule {
-                        trigger: drafts.new_hold_trigger.trim().to_string(),
-                        target: drafts.new_hold_target.trim().to_string(),
-                        cancel_keys: vec!["Esc".to_string(), "Tab".to_string()],
-                    });
-                    res.profile_changed = true;
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTrigger, hud_hwnd);
                 }
-            });
-        });
+                ui.label(egui::RichText::new("长按").size(11.5).color(TEXT_MUTED));
+                if capture_button(ui, cap_tgt, &tgt_lbl)
+                    .on_hover_text("系统帮你持续按住不放的目标键")
+                    .clicked()
+                {
+                    drafts.toggle_capture(ui.ctx(), CaptureTarget::NewHoldTarget, hud_hwnd);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_action_button(ui, Icon::Plus, "添加", false).clicked()
+                        && !drafts.new_hold_trigger.trim().is_empty()
+                        && !drafts.new_hold_target.trim().is_empty()
+                    {
+                        p.toggle_holds.push(ToggleHoldRule {
+                            trigger: drafts.new_hold_trigger.trim().to_string(),
+                            target: drafts.new_hold_target.trim().to_string(),
+                            cancel_keys: vec!["Esc".to_string(), "Tab".to_string()],
+                        });
+                        res.profile_changed = true;
+                    }
+                });
+            },
+        );
     });
 }
 

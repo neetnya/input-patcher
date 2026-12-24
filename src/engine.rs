@@ -148,12 +148,7 @@ impl EngineState {
     }
 
     fn report_gamepad_inject_error(&mut self) {
-        let msg = if !crate::gamepad::is_supported() {
-            "未启用虚拟手柄特性（需 --features gamepad 编译）"
-        } else {
-            "未检测到 ViGEmBus 驱动，无法注入手柄"
-        };
-        self.set_advisory(Some(msg.to_string()), true, false);
+        self.set_advisory(Some("缺少 ViGEmBus 驱动".to_string()), true, false);
     }
 
     fn set_hi_res(&mut self, want: bool) {

@@ -23,8 +23,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-/// LT/RT 模拟扳机判定为“按下”的阈值（0~255，128 约为半程）。
-const XINPUT_TRIGGER_THRESHOLD: u8 = 128;
+/// LT/RT 模拟扳机双阈值迟滞（0~255）：按下 >= 128，松开 < 96，防止半程附近抖动误触发。
+const XINPUT_TRIGGER_PRESS_THRESHOLD: u8 = 128;
+const XINPUT_TRIGGER_RELEASE_THRESHOLD: u8 = 96;
+
+fn trigger_pressed_with_hysteresis(value: u8, was_pressed: bool) -> bool {
+    if was_pressed {
+        value >= XINPUT_TRIGGER_RELEASE_THRESHOLD
+    } else {
+        value >= XINPUT_TRIGGER_PRESS_THRESHOLD
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TriggerKey {
@@ -254,18 +263,27 @@ pub fn set_hooks_suspended(suspended: bool) {
     }
 }
 
-/// 读取单个 XInput 控制器状态并合并进 16 键位图；返回该控制器是否在线。
-fn poll_xinput_slot(user_idx: u32, down: &mut [bool; 16]) -> bool {
+/// 读取单个 XInput 控制器状态并合并进 16 键位图（LT/RT 带迟滞防抖）；返回该控制器是否在线。
+fn poll_xinput_slot(
+    user_idx: u32,
+    prev_triggers: &mut (bool, bool),
+    down: &mut [bool; 16],
+) -> bool {
     let mut state = XINPUT_STATE::default();
     let err = unsafe { XInputGetState(user_idx, &mut state) };
     if err != 0 {
+        *prev_triggers = (false, false);
         return false;
     }
+    let lt = trigger_pressed_with_hysteresis(state.Gamepad.bLeftTrigger, prev_triggers.0);
+    let rt = trigger_pressed_with_hysteresis(state.Gamepad.bRightTrigger, prev_triggers.1);
+    *prev_triggers = (lt, rt);
+
     let mask = state.Gamepad.wButtons.0;
     for btn in GamepadButton::ALL {
         let pressed = match btn {
-            GamepadButton::Lt => state.Gamepad.bLeftTrigger >= XINPUT_TRIGGER_THRESHOLD,
-            GamepadButton::Rt => state.Gamepad.bRightTrigger >= XINPUT_TRIGGER_THRESHOLD,
+            GamepadButton::Lt => lt,
+            GamepadButton::Rt => rt,
             _ => btn.xinput_bit().is_some_and(|bit| (mask & bit) != 0),
         };
         if pressed {
@@ -275,11 +293,16 @@ fn poll_xinput_slot(user_idx: u32, down: &mut [bool; 16]) -> bool {
     true
 }
 
-/// 读取全部 0..4 号 XInput 手柄的合并按键状态（用于按键录制）。
-fn poll_xinput_buttons_all() -> [bool; 16] {
+/// 读取全部物理 XInput 手柄的合并按键状态（自动跳过本程序虚拟手柄槽位，用于按键录制）。
+fn poll_xinput_buttons_all(slot_triggers: &mut [(bool, bool); 4]) -> [bool; 16] {
     let mut down = [false; 16];
-    for user_idx in 0u32..4 {
-        let _ = poll_xinput_slot(user_idx, &mut down);
+    let skip_slot = crate::gamepad::virtual_slot();
+    for (idx, triggers) in slot_triggers.iter_mut().enumerate() {
+        if skip_slot == Some(idx as u32) {
+            *triggers = (false, false);
+            continue;
+        }
+        let _ = poll_xinput_slot(idx as u32, triggers, &mut down);
     }
     down
 }
@@ -289,6 +312,7 @@ fn poll_xinput_buttons_all() -> [bool; 16] {
 pub struct InputRecorder {
     prev_down: [bool; 256],
     prev_gamepad: [bool; 16],
+    prev_gamepad_triggers: [(bool, bool); 4],
     started_at: Instant,
     allow_mouse_click: bool,
     allow_gamepad: bool,
@@ -330,14 +354,16 @@ impl InputRecorder {
         for vk in 1u16..=254 {
             prev_down[vk as usize] = is_vk_physically_down(vk);
         }
+        let mut prev_gamepad_triggers = [(false, false); 4];
         let prev_gamepad = if allow_gamepad {
-            poll_xinput_buttons_all()
+            poll_xinput_buttons_all(&mut prev_gamepad_triggers)
         } else {
             [false; 16]
         };
         Self {
             prev_down,
             prev_gamepad,
+            prev_gamepad_triggers,
             started_at: Instant::now(),
             allow_mouse_click,
             allow_gamepad,
@@ -407,7 +433,7 @@ impl InputRecorder {
 
         // 5. XInput 手柄按键与 LT/RT 扳机上升沿检测
         if self.allow_gamepad {
-            let curr_gp = poll_xinput_buttons_all();
+            let curr_gp = poll_xinput_buttons_all(&mut self.prev_gamepad_triggers);
             for btn in GamepadButton::ALL {
                 let idx = btn.index();
                 if curr_gp[idx] && !self.prev_gamepad[idx] {
@@ -421,16 +447,15 @@ impl InputRecorder {
     }
 }
 
-/// 后台 XInput 监听线程：仅在当前预设包含手柄触发规则且未暂停时以 ~125Hz 轮询已连接控制器。
+/// 后台 XInput 监听线程：仅在当前预设包含手柄触发规则且未暂停时以 ~125Hz 轮询已连接物理控制器。
 fn run_gamepad_poll_loop() {
     let mut prev_down = [false; 16];
+    let mut was_polling = false;
     let mut slot_connected = [true; 4];
     let mut slot_last_probe: [Option<Instant>; 4] = [None; 4];
+    let mut slot_triggers = [(false, false); 4];
 
-    loop {
-        let Some(ctx) = HOOK_CTX.get() else {
-            break;
-        };
+    while let Some(ctx) = HOOK_CTX.get() {
         if ctx.shutdown_requested.load(Ordering::Acquire) {
             break;
         }
@@ -449,26 +474,41 @@ fn run_gamepad_poll_loop() {
             if ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed) {
                 let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
             }
+            was_polling = false;
             prev_down = [false; 16];
+            slot_triggers = [(false, false); 4];
             thread::sleep(Duration::from_millis(80));
             continue;
         }
 
         let now = Instant::now();
+        let skip_slot = crate::gamepad::virtual_slot();
         let mut curr_down = [false; 16];
         for idx in 0..4usize {
+            if skip_slot == Some(idx as u32) {
+                slot_triggers[idx] = (false, false);
+                continue;
+            }
             if !slot_connected[idx] {
                 let due = slot_last_probe[idx]
-                    .map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
                 if !due {
                     continue;
                 }
             }
-            let online = poll_xinput_slot(idx as u32, &mut curr_down);
+            let online = poll_xinput_slot(idx as u32, &mut slot_triggers[idx], &mut curr_down);
             slot_connected[idx] = online;
             if !online {
                 slot_last_probe[idx] = Some(now);
             }
+        }
+
+        // 从停用/暂停恢复的首帧仅建立物理按键基线快照，避免把已按住未松的键误判为上升沿
+        if !was_polling {
+            was_polling = true;
+            prev_down = curr_down;
+            thread::sleep(Duration::from_millis(8));
+            continue;
         }
 
         if let Ok(rules) = ctx.compiled.read() {
@@ -479,10 +519,11 @@ fn run_gamepad_poll_loop() {
                     if !ctx.gamepad_hold_turbo_down.swap(true, Ordering::Relaxed) {
                         let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(true));
                     }
-                } else if !curr_down[idx] && prev_down[idx] {
-                    if ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed) {
-                        let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
-                    }
+                } else if !curr_down[idx]
+                    && prev_down[idx]
+                    && ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed)
+                {
+                    let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
                 }
             } else if ctx.gamepad_hold_turbo_down.swap(false, Ordering::Relaxed) {
                 let _ = ctx.engine_tx.send(EngineCommand::SetHoldTurbo(false));
@@ -787,4 +828,23 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
 
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analog_trigger_hysteresis_prevents_midpoint_chatter() {
+        // 未按下时必须达到 128 才触发
+        assert!(!trigger_pressed_with_hysteresis(0, false));
+        assert!(!trigger_pressed_with_hysteresis(127, false));
+        assert!(trigger_pressed_with_hysteresis(128, false));
+
+        // 已按下后在 96..=127 区间抖动仍保持按下，避免重复上升沿
+        assert!(trigger_pressed_with_hysteresis(127, true));
+        assert!(trigger_pressed_with_hysteresis(96, true));
+        assert!(!trigger_pressed_with_hysteresis(95, true));
+        assert!(!trigger_pressed_with_hysteresis(0, true));
+    }
 }

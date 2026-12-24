@@ -19,7 +19,7 @@
   - 切换窗口自动释放所有长按锁定防卡键。
   - 检测到高权限窗口触发 UIPI 拦截时，支持一键管理员提权重启。
 - **绿色便携**：首次启动保持零预设干净状态，所有配置均自动保存在程序同目录的 `config.toml` 中。
-- **XInput 手柄绑定与虚拟注入**：支持直接录制与监听 XInput 手柄 14 键及 `LT`/`RT` 扳机（可作为连发触发、转译原键、长按开关键或动作目标）；启用 `--features gamepad` 并安装 ViGEmBus 后可输出虚拟 Xbox 360 手柄按键、扳机与长按锁定。
+- **XInput 手柄绑定与虚拟注入**：支持直接录制与监听 XInput 手柄 14 键及 `LT`/`RT` 扳机（可作为连发触发、转译原键、长按开关键或动作目标）；安装 ViGEmBus 驱动后即可输出虚拟 Xbox 360 手柄按键、扳机与长按锁定。
 
 ## 快速使用
 
@@ -33,11 +33,7 @@
 前置条件：安装 [Rust 工具链](https://rustup.rs/)（MSVC target）及 Windows SDK。
 
 ```powershell
-# 标准版（纯键鼠，单文件零运行时依赖）
 cargo build --release
-
-# 启用虚拟手柄支持（需预先安装 ViGEmBus 驱动）
-cargo build --release --features gamepad
 ```
 
-编译产物位于 `target\release\input-patcher.exe`，配置示例可参考 [config.example.toml](config.example.toml)。
+编译产物位于 `target\release\input-patcher.exe`（如需输出虚拟手柄按键，系统安装 ViGEmBus 驱动即可自动识别），配置示例可参考 [config.example.toml](config.example.toml)。
